@@ -1,0 +1,108 @@
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index 03975de..5789e10 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -1461,7 +1461,15 @@ static bool tunnel_reset_stream(void *vctx) {
+ #endif
+ #define REQ_QUEUE_BYTES (REQ_LOW_RAM ? 4096 : 16384)
+ // Largest free block a request send needs: the TLS record plus overhead.
+-#define REQ_TLS_BLOCK   (CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN + 512)
++// A record never exceeds this session's largest outbound frame (the
++// envelope scratch plus framing), so on a small session the TLS
++// out-content cap is not the bound. Requiring it (4096+512 here) parked
++// the pump under a largest block the sender's own stage buffer and queued
++// copies had carved below it, and the sender timed out behind the pump.
++#define REQ_TLS_RECORD_MAX \
++    (CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN < OUT_ENV_SCRATCH + 256 \
++         ? CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN : OUT_ENV_SCRATCH + 256)
++#define REQ_TLS_BLOCK   (REQ_TLS_RECORD_MAX + 512)
+ 
+ enum class req_op_kind : uint8_t { Open, Body, Cancel };
+ 
+@@ -1708,11 +1716,29 @@ static bool req_pump_tx(esp_tls_t *tls, Session &session,
+     // when there is something to send.
+     if (!uxQueueMessagesWaiting(s_req_q)) return true;
+     int32_t queued = s_req_queued_bytes;
++    // A gated pump is otherwise silent: the sender just times out (a voice
++    // turn reads that as CAN'T KEEP UP at the 2048-byte chunk on this
++    // board). Say which gate holds it, throttled, with the heap sizes.
++    static int64_t s_gated_log_us;
++    auto gated = [&]() {
++        int64_t now = esp_timer_get_time();
++        if (now - s_gated_log_us >= 500000) {
++            s_gated_log_us = now;
++            ESP_LOGW(TAG, "request TX held: queued %d bytes, dma free/largest %u/%u, "
++                          "largest8 %u (TLS block needs %u)",
++                     (int)queued,
++                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
++                     (unsigned)REQ_TLS_BLOCK);
++        }
++        return true;
++    };
+     if (tx_needs_dma_reserve<Session>::value
+         && (!noise_tx_has_dma_headroom_reclaiming(queued > 0 ? (size_t)queued : 0)
+-            || !noise_tx_has_contiguous_dma_headroom())) return true;
++            || !noise_tx_has_contiguous_dma_headroom())) return gated();
+     if (tx_needs_dma_reserve<Session>::value && REQ_LOW_RAM
+-        && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < REQ_TLS_BLOCK) return true;
++        && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < REQ_TLS_BLOCK) return gated();
+     req_op op;
+     if (!req_take(&op)) return true;
+     *did = true;
+@@ -3212,6 +3238,12 @@ static void idle_wait(esp_tls_t *tls, uint64_t last_busy_us) {
+         return;
+     }
+     int ms = s_power_save && quiet_us > POWER_SAVE_QUIET_MS * 1000ULL ? POWER_SAVE_POLL_MS : IDLE_POLL_MS;
++#if CONFIG_HOMEHUB_DAEMON_REQUESTS
++    // A queued request that the DMA gates just held back must not wait out
++    // the power-save poll either: recheck at the idle poll instead. The
++    // sender's wait budget (200 ms for a voice chunk) has to cover this.
++    if (s_req_q && uxQueueMessagesWaiting(s_req_q) > 0 && ms > IDLE_POLL_MS) ms = IDLE_POLL_MS;
++#endif
+     fd_set rd;
+     FD_ZERO(&rd);
+     FD_SET(fd, &rd);
+@@ -5416,20 +5448,36 @@ static int64_t req_open_on(bool gadget_api, const char *verb, const char *path,
+ extern "C" bool noise_ctrl_req_send(int64_t id, const void *data, size_t len,
+                                     bool end_body, int wait_ms) {
+     if (!s_req_q || id < REQ_STREAM_BASE) return false;
+-    uint8_t *copy = static_cast<uint8_t *>(malloc(len ? len : 1));
+-    if (!copy) return false;
+-    if (len) memcpy(copy, data, len);
+-    req_op op = {req_op_kind::Body, end_body, id, copy, len, nullptr, nullptr, 0, false, nullptr, false};
++    // Wait for queue space before copying: holding the copy through the
++    // wait carves a block out of the heap the pump's own gates measure,
++    // and can hold the very headroom the pumped sends need to release.
+     int64_t deadline = esp_timer_get_time() + (int64_t)wait_ms * 1000;
+     while (s_req_queued_bytes > 0
+            && s_req_queued_bytes + (int32_t)len > REQ_QUEUE_BYTES) {
+         int64_t left = deadline - esp_timer_get_time();
+         if (left <= 0) {
+-            free(copy);
++            ESP_LOGW(TAG, "request %lld send timed out after %d ms (%u bytes; queued %d/%d, "
++                          "dma free/largest %u/%u, largest8 %u)",
++                     (long long)id, wait_ms, (unsigned)len, (int)s_req_queued_bytes,
++                     REQ_QUEUE_BYTES,
++                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+             return false;
+         }
+         vTaskDelay(pdMS_TO_TICKS(5) ? pdMS_TO_TICKS(5) : 1);
+     }
++    uint8_t *copy = static_cast<uint8_t *>(malloc(len ? len : 1));
++    if (!copy) {
++        ESP_LOGW(TAG, "request %lld send: no %u-byte copy block (dma free/largest %u/%u, largest8 %u)",
++                 (long long)id, (unsigned)len,
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
++        return false;
++    }
++    if (len) memcpy(copy, data, len);
++    req_op op = {req_op_kind::Body, end_body, id, copy, len, nullptr, nullptr, 0, false, nullptr, false};
+     int64_t left = deadline - esp_timer_get_time();
+     if (!req_put(op, left > 0 ? pdMS_TO_TICKS(left / 1000) : 0)) {
+         free(copy);

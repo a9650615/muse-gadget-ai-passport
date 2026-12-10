@@ -1,4 +1,5 @@
 diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index 35631c3..5789e10 100644
 --- a/esp32/main/noise_control.cpp
 +++ b/esp32/main/noise_control.cpp
 @@ -229,15 +229,19 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
