@@ -1,0 +1,17 @@
+# 上游 SDK clone，不進本專案版控
+upstream/
+# 建置產出與設定（含 token 注入的 sdkconfig）
+build*/
+*.bin
+!patches/*.patch
+# 序列 log 與擷取檔
+logs/
+*.log
+serial*.log
+capture*.log
+# 本機工具鏈
+.tools/
+.espressif/
+# secret
+sdk_token
+.staging/
