@@ -13,9 +13,14 @@
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
-SDK="$PROJ/upstream/muse-gadget-sdk"
-FALLBACK_IDF="$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/esp-idf-v6.0.3"
-FALLBACK_TOOLS="$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/.espressif"
+# SDK clone 位置：SDK_DIR 環境變數優先，缺省 upstream/muse-gadget-sdk。
+# 2026-12-11 實際建置用 boss-desk 調查目錄的 clone：
+#   SDK_DIR=~/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/muse-gadget-sdk
+SDK="${SDK_DIR:-$PROJ/upstream/muse-gadget-sdk}"
+# canonicalize（/home 與 /var/home 是同一目錄的兩個路徑）：既有建置快取裡的
+# python 路徑用 /var/home 那條，混用會被 CMake 以路徑不一致拒絕。
+FALLBACK_IDF="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/esp-idf-v6.0.3")"
+FALLBACK_TOOLS="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/.espressif")"
 if [ -z "${IDF_PATH:-}" ]; then
   if [ -f "$PROJ/.tools/esp-idf-v6.0.3/export.sh" ]; then IDF_PATH="$PROJ/.tools/esp-idf-v6.0.3"; else IDF_PATH="$FALLBACK_IDF"; fi
 fi

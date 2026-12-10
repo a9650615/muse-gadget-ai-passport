@@ -5,9 +5,11 @@
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
-SDK="$PROJ/upstream/muse-gadget-sdk"
-FALLBACK_IDF="$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/esp-idf-v6.0.3"
-FALLBACK_TOOLS="$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/.espressif"
+# SDK clone 位置：SDK_DIR 環境變數優先，缺省 upstream/muse-gadget-sdk（見 build.sh）。
+SDK="${SDK_DIR:-$PROJ/upstream/muse-gadget-sdk}"
+# canonicalize（見 build.sh）：避免 /home 與 /var/home 路徑不一致被拒絕。
+FALLBACK_IDF="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/esp-idf-v6.0.3")"
+FALLBACK_TOOLS="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/.espressif")"
 if [ -z "${IDF_PATH:-}" ]; then
   if [ -f "$PROJ/.tools/esp-idf-v6.0.3/export.sh" ]; then IDF_PATH="$PROJ/.tools/esp-idf-v6.0.3"; else IDF_PATH="$FALLBACK_IDF"; fi
 fi

@@ -1,0 +1,100 @@
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index 5789e10..ff4a567 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -223,9 +223,14 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
+ #define WS_BUF_SIZE (SMALL_CONTROL_SESSION ? 7 * 1024 : 16 * 1024)
+ #endif
+ // Inbound WebSocket frames: SVC_FRAME_SCRATCH plus framing and the AEAD tag.
+-#if SMALL_CONTROL_SESSION && (CONFIG_MUSE_BOARD_AI_PASSPORT || \
+-                             CONFIG_MUSE_BOARD_M5STACK_ATOMS3)
++// The AI Passport decrypts in place (below), so its rx_buf is also the
++// plaintext scratch: it takes the 17 KB the other small sessions use, which
++// holds Muse's 16 KB reply frames (a 16424-byte WS payload), funded by the
++// smaller reassembly scratch below so the kept total does not grow.
++#if SMALL_CONTROL_SESSION && CONFIG_MUSE_BOARD_M5STACK_ATOMS3
+ #define WS_RX_BUF_SIZE (SVC_FRAME_SCRATCH + 1024)
++#elif SMALL_CONTROL_SESSION && CONFIG_MUSE_BOARD_AI_PASSPORT
++#define WS_RX_BUF_SIZE (17 * 1024)
+ #else
+ #define WS_RX_BUF_SIZE (SMALL_CONTROL_SESSION ? 17 * 1024 : WS_BUF_SIZE)
+ #endif
+@@ -247,6 +252,26 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
+ #define INBOUND_IN_PLACE 0
+ #endif
+ 
++#if SMALL_CONTROL_SESSION && CONFIG_MUSE_BOARD_AI_PASSPORT
++// Reassembly scratch (serviceResponseScratch): only a message split across
++// transport frames lands here; a one-frame message is decoded in place in
++// the transport scratch and never touches it. The AI Passport's inbound
++// service messages arrive one frame per 16 KB body chunk, so 8 KB here
++// still reassembles the modest control responses, and the 4 KB given up
++// funds the 17 KB rx_buf above: the kept session buffers stay the same
++// total, so DMA headroom (the 16 KB TX reserve) is unchanged.
++#define SR_FRAME_SCRATCH (8 * 1024)
++#else
++#define SR_FRAME_SCRATCH SVC_FRAME_SCRATCH
++#endif
++#if INBOUND_IN_PLACE
++// In place, the plaintext scratch is rx_buf itself, so its capacity is
++// WS_RX_BUF_SIZE, not SVC_FRAME_SCRATCH.
++#define INBOUND_TF_CAP WS_RX_BUF_SIZE
++#else
++#define INBOUND_TF_CAP SVC_FRAME_SCRATCH
++#endif
++
+ // A device-key msg2 arrives whole in the WebSocket buffer. One from a VM that
+ // must attest carries its evidence (up to NOISE_DEVICE_KEY_MSG2_PAYLOAD_MAX), so
+ // only a build with a verifier and a buffer that holds the largest one can
+@@ -339,7 +364,7 @@ static bool keep_session_buffers(void) {
+     if (!s_keep_rx) s_keep_rx = static_cast<uint8_t *>(
+         heap_caps_malloc(WS_RX_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+     if (!s_keep_sr) s_keep_sr = static_cast<uint8_t *>(
+-        heap_caps_malloc(SVC_FRAME_SCRATCH, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++        heap_caps_malloc(SR_FRAME_SCRATCH, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+     if (!s_keep_ws) s_keep_ws = static_cast<uint8_t *>(heap_caps_aligned_alloc(
+         WS_HEADROOM, WS_HEADROOM + WS_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+     if (!s_keep_svc) s_keep_svc = static_cast<uint8_t *>(
+@@ -3555,8 +3580,8 @@ static session_result_t run_session(stack_monitor_t *stack) {
+         heap_caps_malloc(SVC_FRAME_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+     if (!tf_scratch) tf_scratch = static_cast<uint8_t *>(malloc(SVC_FRAME_SCRATCH));
+     sr_scratch = static_cast<uint8_t *>(
+-        heap_caps_malloc(SVC_FRAME_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+-    if (!sr_scratch) sr_scratch = static_cast<uint8_t *>(malloc(SVC_FRAME_SCRATCH));
++        heap_caps_malloc(SR_FRAME_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!sr_scratch) sr_scratch = static_cast<uint8_t *>(malloc(SR_FRAME_SCRATCH));
+ #endif  // INBOUND_IN_PLACE
+ 
+     if (!ws_buf || !rx_buf || !svc_scratch || !env_scratch
+@@ -3750,11 +3775,11 @@ static session_result_t run_session(stack_monitor_t *stack) {
+ #if INBOUND_IN_PLACE
+                     // The plaintext limit tf_scratch's size sets elsewhere.
+                     ByteSpan(tf_scratch, std::min(static_cast<size_t>(n),
+-                                                  static_cast<size_t>(SVC_FRAME_SCRATCH))),
++                                                  static_cast<size_t>(INBOUND_TF_CAP))),
+ #else
+                     ByteSpan(tf_scratch, SVC_FRAME_SCRATCH),
+ #endif
+-                    ByteSpan(sr_scratch, SVC_FRAME_SCRATCH),
++                    ByteSpan(sr_scratch, SR_FRAME_SCRATCH),
+                     Span<HeaderView>(hdr_storage, 16));
+ 
+                 if (!inbound.ok()) {
+@@ -3762,7 +3787,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
+                     // Too large only if the frame's plaintext can't fit the scratch:
+                     // a PSA allocation failure is ResourceExhausted too, and isn't.
+                     if (inbound.status.IsResourceExhausted() &&
+-                        static_cast<size_t>(n) > SVC_FRAME_SCRATCH + CryptoBackend::kAes256GcmTagSize) {
++                        static_cast<size_t>(n) > INBOUND_TF_CAP + CryptoBackend::kAes256GcmTagSize) {
+                         s_req_too_large = true;
+                     }
+                     end_reason = "inbound frame rejected";
+@@ -3996,7 +4021,7 @@ cleanup:
+     // Kept for the next session (keep_session_buffers); only the decrypted
+     // traffic they held is wiped.
+     if (rx_buf) memset(rx_buf, 0, WS_RX_BUF_SIZE);
+-    if (sr_scratch) memset(sr_scratch, 0, SVC_FRAME_SCRATCH);
++    if (sr_scratch) memset(sr_scratch, 0, SR_FRAME_SCRATCH);
+     if (ws_buf) memset(ws_buf, 0, ws_buf_size);
+     if (svc_scratch) memset(svc_scratch, 0, OUT_SVC_SCRATCH);
+     if (env_scratch) memset(env_scratch, 0, OUT_ENV_SCRATCH);
