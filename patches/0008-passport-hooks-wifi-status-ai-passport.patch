@@ -1,0 +1,273 @@
+diff --git a/esp32/CMakeLists.txt b/esp32/CMakeLists.txt
+index d996850..2bde25f 100644
+--- a/esp32/CMakeLists.txt
++++ b/esp32/CMakeLists.txt
+@@ -13,6 +13,13 @@
+ # limitations under the License.
+ 
+ cmake_minimum_required(VERSION 3.16)
++# AI Passport product hooks (muse-gadget-ai-passport patches/0008): official
++# extension point, esp32/docs/product-integration.md. This patched tree only
++# builds AI Passport (0001-0007 are board-specific), so the selection is
++# unconditional; all three values must be set together.
++set(PRODUCT_CONTROL_COMPONENT passport_hooks)
++set(PRODUCT_CONTROL_EXTENSION_HEADER passport_hooks.h)
++set(PRODUCT_CONTROL_EXTENSION_IMPL passport_hooks.inc)
+ include("${CMAKE_CURRENT_LIST_DIR}/cmake/project.cmake")
+ project(muse-gadget)
+ include("${CMAKE_CURRENT_LIST_DIR}/cmake/validate_config.cmake")
+diff --git a/esp32/components/passport_hooks/CMakeLists.txt b/esp32/components/passport_hooks/CMakeLists.txt
+new file mode 100644
+index 0000000..a434b9e
+--- /dev/null
++++ b/esp32/components/passport_hooks/CMakeLists.txt
+@@ -0,0 +1,19 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++# Command-only product component (esp32/docs/product-integration.md): no
++# sources of its own. passport_hooks.inc is compiled once, inside main's
++# noise_control.cpp, where add_command()/queue_result() and main's Wi-Fi
++# readers (wifi_known_*, wifi_mgr_*) are visible.
++idf_component_register(INCLUDE_DIRS "include")
+diff --git a/esp32/components/passport_hooks/include/passport_hooks.h b/esp32/components/passport_hooks/include/passport_hooks.h
+new file mode 100644
+index 0000000..356945e
+--- /dev/null
++++ b/esp32/components/passport_hooks/include/passport_hooks.h
+@@ -0,0 +1,34 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++// AI Passport product hooks: the static registry of extra link.invoke
++// commands this build adds on top of the SDK (esp32/docs/
++// product-integration.md). The header is included by main/noise_control.cpp
++// before the register builder; the implementation (passport_hooks.inc) is
++// included after queue_result(). Neither touches SDK sources.
++
++#include "cJSON.h"
++#include "noise_control.h"
++
++static void passport_hooks_register_commands(cJSON *commands);
++#define PRODUCT_CONTROL_REGISTER_COMMANDS passport_hooks_register_commands
++
++static bool passport_hooks_invoke(const char *command, cJSON *params,
++                                  noise_ctrl_session_generation_t generation,
++                                  const char *request_id);
++#define PRODUCT_CONTROL_INVOKE passport_hooks_invoke
+diff --git a/esp32/components/passport_hooks/include/passport_hooks.inc b/esp32/components/passport_hooks/include/passport_hooks.inc
+new file mode 100644
+index 0000000..50611ac
+--- /dev/null
++++ b/esp32/components/passport_hooks/include/passport_hooks.inc
+@@ -0,0 +1,184 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// AI Passport product hooks, compiled inside main/noise_control.cpp at the
++// PRODUCT_CONTROL_EXTENSION_IMPL point (after queue_result()). Adding a
++// widget = one handler + one row in s_passport_hooks below; nothing else in
++// the SDK changes. The registry is const: zero resident RAM beyond flash.
++// Handlers run on the control-session task, must not block long, and must
++// return through queue_result() exactly once.
++
++#include <string.h>
++
++#include "esp_netif.h"
++#include "esp_wifi.h"
++#include "network_proxy.h"
++#include "wifi_known_auth.h"
++// main's Wi-Fi readers are C; noise_control.cpp is C++, so their headers must
++// come in with C linkage (as config_store.h does at the top of that file).
++// network_proxy.h / wifi_known_auth.h above are already included, so their
++// include guards keep this block to declarations only.
++extern "C" {
++#include "wifi_known.h"
++#include "wifi_mgr.h"
++}
++
++typedef void (*passport_hook_handler_t)(const cJSON *params,
++                                        noise_ctrl_session_generation_t generation,
++                                        const char *request_id);
++
++typedef struct {
++    const char *name;    // link.invoke command name (passport.* namespace)
++    const char *help;    // link.register commands_v2 description, kept terse
++    passport_hook_handler_t handler;
++} passport_hook_t;
++
++// ---- passport.wifi_status ---------------------------------------------------
++// Synchronous read-only diagnostics for multi-network use: current link
++// (SSID/RSSI/channel/IP from the driver's AP info, no new scan), the network
++// being joined if any, and the saved-network list (SSID/auth/hidden/proxy
++// kind+host+port). Passwords and proxy credentials are never included.
++static void passport_wifi_status_handler(const cJSON *params,
++                                         noise_ctrl_session_generation_t generation,
++                                         const char *request_id) {
++    (void)params;
++    cJSON *payload = cJSON_CreateObject();
++    cJSON *result = cJSON_CreateObject();
++    if (!payload || !result) {
++        cJSON_Delete(payload);
++        cJSON_Delete(result);
++        result = cJSON_CreateObject();
++        cJSON *error = result ? cJSON_AddObjectToObject(result, "error") : nullptr;
++        if (result) {
++            cJSON_AddBoolToObject(result, "ok", false);
++            if (error) {
++                cJSON_AddStringToObject(error, "code", "out_of_memory");
++                cJSON_AddStringToObject(error, "message", "could not build wifi status");
++            }
++            queue_result(generation, request_id, result);
++        }
++        return;
++    }
++
++    bool connected = wifi_mgr_is_connected();
++    cJSON_AddBoolToObject(payload, "connected", connected);
++    if (connected) {
++        wifi_ap_record_t ap;
++        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.ssid[0]) {
++            char ssid[sizeof(ap.ssid) + 1];
++            size_t n = strnlen((const char *)ap.ssid, sizeof(ap.ssid));
++            memcpy(ssid, ap.ssid, n);
++            ssid[n] = '\0';
++            cJSON_AddStringToObject(payload, "ssid", ssid);
++            cJSON_AddNumberToObject(payload, "rssi_dbm", ap.rssi);
++            cJSON_AddNumberToObject(payload, "channel", ap.primary);
++        }
++        esp_netif_t *netif = wifi_mgr_get_netif();
++        esp_netif_ip_info_t ipinfo;
++        if (netif && esp_netif_get_ip_info(netif, &ipinfo) == ESP_OK) {
++            char ip[16];
++            if (esp_ip4addr_ntoa(&ipinfo.ip, ip, sizeof(ip))) {
++                cJSON_AddStringToObject(payload, "ip", ip);
++            }
++        }
++    } else {
++        char joining[33];
++        if (wifi_mgr_joining(joining, sizeof(joining))) {
++            cJSON_AddStringToObject(payload, "joining", joining);
++        }
++    }
++
++    cJSON *saved = cJSON_AddArrayToObject(payload, "saved");
++    wifi_known_list_t *list = wifi_known_snapshot();
++    if (!list) {
++        cJSON_AddBoolToObject(payload, "saved_read_failed", true);
++    } else {
++        for (int i = 0; i < list->count; i++) {
++            const wifi_known_net_t *net = &list->nets[i];
++            cJSON *entry = saved ? cJSON_CreateObject() : nullptr;
++            if (!entry) break;
++            cJSON_AddStringToObject(entry, "ssid", net->ssid);
++            const char *auth = wifi_known_auth_name(net->auth);
++            cJSON_AddStringToObject(entry, "auth", auth ? auth : "unknown");
++            cJSON_AddBoolToObject(entry, "hidden", net->hidden);
++            cJSON *proxy = cJSON_AddObjectToObject(entry, "proxy");
++            if (proxy) {
++                const char *kind = "off";
++                switch (net->proxy.type) {
++                    case NETWORK_PROXY_HTTP: kind = "http"; break;
++                    case NETWORK_PROXY_SOCKS5: kind = "socks5"; break;
++                    case NETWORK_PROXY_INVALID: kind = "invalid"; break;
++                    default: break;
++                }
++                cJSON_AddStringToObject(proxy, "type", kind);
++                if (net->proxy.type == NETWORK_PROXY_HTTP
++                    || net->proxy.type == NETWORK_PROXY_SOCKS5) {
++                    // Host/port only: never proxy username or password.
++                    cJSON_AddStringToObject(proxy, "host", net->proxy.host);
++                    cJSON_AddNumberToObject(proxy, "port", net->proxy.port);
++                }
++            }
++            cJSON_AddItemToArray(saved, entry);
++        }
++        cJSON_AddNumberToObject(payload, "saved_count", list->count);
++        wifi_known_drop(list);  // wipes passwords, then frees
++    }
++
++    ESP_LOGI(TAG, "passport hook: wifi_status connected=%d", (int)connected);
++    cJSON_AddBoolToObject(result, "ok", true);
++    cJSON_AddItemToObject(result, "payload", payload);
++    queue_result(generation, request_id, result);
++}
++
++// ---- registry ---------------------------------------------------------------
++
++static const passport_hook_t s_passport_hooks[] = {
++    { "passport.wifi_status",
++      "Report Wi-Fi diagnostics: connected (SSID, RSSI dBm, channel, IP), the "
++      "network being joined if any, and the saved networks (SSID, auth kind, "
++      "hidden, proxy kind/host/port). Read-only; no passwords. No params.",
++      passport_wifi_status_handler },
++};
++
++static bool passport_hooks_safe_mode(void) {
++#if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
++    return muse_bootguard_mode() == MUSE_BOOT_SAFE;
++#else
++    return false;
++#endif
++}
++
++static void passport_hooks_register_commands(cJSON *commands) {
++    // SAFE mode lists only device.health (noise_control.cpp); stay off there.
++    if (passport_hooks_safe_mode()) return;
++    for (size_t i = 0; i < sizeof(s_passport_hooks) / sizeof(s_passport_hooks[0]); i++) {
++        add_command(commands, s_passport_hooks[i].name, s_passport_hooks[i].help,
++                    nullptr, nullptr);
++    }
++}
++
++static bool passport_hooks_invoke(const char *command, cJSON *params,
++                                  noise_ctrl_session_generation_t generation,
++                                  const char *request_id) {
++    if (passport_hooks_safe_mode()) return false;
++    for (size_t i = 0; i < sizeof(s_passport_hooks) / sizeof(s_passport_hooks[0]); i++) {
++        if (strcmp(command, s_passport_hooks[i].name) == 0) {
++            s_passport_hooks[i].handler(params, generation, request_id);
++            return true;
++        }
++    }
++    return false;
++}
