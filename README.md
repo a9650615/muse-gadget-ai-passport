@@ -18,7 +18,7 @@ Boss 的 AI Passport（ESP32-C3，FoloToy 玩具板，repo 外的 EdgeWeave 專�
 
 ## 工具鏈
 
-- ESP-IDF 必須 v6.0.3（官方鎖版，其他版本不支援）。本機安裝在 boss-desk 調查目錄的 `gadget-check/tools/`（隔離於既有 v5.5.2 之外）。腳本以 `IDF_PATH`/`IDF_TOOLS_PATH` 環境變數指向，缺省值寫在腳本裡。
+- ESP-IDF 必須 v6.0.3（官方鎖版，其他版本不支援）。路徑慣例（`scripts/build.sh`/`flash.sh`/`debug-drive.py` 共用，環境變數優先）：`IDF_PATH` → 本專案 `.tools/esp-idf-v6.0.3`；`IDF_TOOLS_PATH` → `.tools/.espressif` → `~/.espressif`；`SDK_DIR` → `upstream/muse-gadget-sdk`。慣例位置可以是 symlink——本機 `.tools/` 與 `upstream/muse-gadget-sdk` 都 symlink 指向 boss-desk 調查目錄（`out/muse-recon-2026-12-10/gadget-check/`）既有的 clone 與工具鏈，腳本一律 canonicalize 後使用（建置快取以絕對路徑為鍵）。缺任何一項時腳本錯誤訊息會指明補法。實體機 debug 一條龍（建置→刷機→注入→判讀）見 `docs/debug-workflow.md`。
 - 既有 ESP-IDF v5.5.2 在 `~/Projects/.tools/esp-idf-v5.5.2`，與本專案無關，不要混用。
 
 ## 安全與備份（動任何刷機前先讀）

@@ -1,0 +1,411 @@
+diff --git a/esp32/components/muse/muse_ble.c b/esp32/components/muse/muse_ble.c
+index 03067cd..43fef63 100644
+--- a/esp32/components/muse/muse_ble.c
++++ b/esp32/components/muse/muse_ble.c
+@@ -222,7 +222,8 @@ static void report(const char *cmd, const char *v, const char *res)
+ {
+     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
+                   !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
+-                  !strncmp(cmd, "passport.card", 13) || !strncmp(cmd, "passport.hist", 13);
++                  !strncmp(cmd, "passport.card", 13) || !strncmp(cmd, "passport.hist", 13) ||
++                  !strncmp(cmd, "passport.ask", 12);
+     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
+     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
+     muse_state_poke();
+@@ -243,12 +244,16 @@ static void report(const char *cmd, const char *v, const char *res)
+  * muse_ui_history_push_reply, the same store a completed chat reply uses;
+  * passport.up / passport.down step the recall ring exactly as the up key
+  * (older, stops at the oldest) and the down/aux key (newer, out past the
+- * newest) do. All four are wired-only (!wireless in run_command, the
+- * wg1200 card.prompt precedent): the USB console is physical access, the
+- * same trust as wifi.pass, and no BLE write can reach them. Card/reply
+- * text is never logged (report() masks these two commands like secrets);
+- * results carry counts only. Kept in production firmware on purpose: the
+- * debug path stays available without a reflash. */
++ * newest) do. passport.ask=<text> starts a board-started typed chat turn
++ * (muse_hatch_text_turn; on this Link build the typed JSON rides Home
++ * Link's session and the reply returns as text only), so a model tool call
++ * such as passport.show_card lands through the normal link.invoke path
++ * with no phone-side typing. All five are wired-only (!wireless in
++ * run_command, the wg1200 card.prompt precedent): the USB console is
++ * physical access, the same trust as wifi.pass, and no BLE write can reach
++ * them. Card/reply/ask text is never logged (report() masks these commands
++ * like secrets); results carry counts only. Kept in production firmware on
++ * purpose: the debug path stays available without a reflash. */
+ static const char *passport_debug_card(const char *json, char *buf, size_t len)
+ {
+     cJSON *root = cJSON_Parse(json);
+@@ -408,6 +413,28 @@ static void run_command(char *cmd, muse_line_origin_t origin)
+         } else {
+             res = "error: browse declined";
+         }
++    } else if (!wireless && !strcmp(cmd, "passport.ask")) {
++        /* Board-started typed turn: the copy is owned (and freed) by
++         * muse_hatch_text_turn, so a model tool call such as
++         * passport.show_card comes back through the normal link.invoke
++         * handler. The text itself is never logged (report masks it). */
++        if (!v[0]) {
++            res = "error: passport.ask needs text";
++        } else {
++            size_t n = strlen(v);
++            char *copy = (char *)malloc(n + 1);
++            if (!copy) {
++                res = "error: out_of_memory: could not copy the ask text";
++            } else {
++                memcpy(copy, v, n + 1);
++                if (muse_hatch_text_turn(copy)) {
++                    snprintf(dbg, sizeof(dbg), "ok: text turn started (%u bytes)", (unsigned)n);
++                    res = dbg;
++                } else {
++                    res = "error: text turn refused: not ready or busy";
++                }
++            }
++        }
+ #endif
+ #if CONFIG_MUSE_MOTION_GESTURES
+     } else if (!strcmp(cmd, "motion.lift") && parse_int(v, 0, 1, &n)) {
+diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
+index 8d6e9cd..cf4eb81 100644
+--- a/esp32/components/muse/muse_chat.h
++++ b/esp32/components/muse/muse_chat.h
+@@ -182,18 +182,23 @@ size_t muse_hatch_mp3_selftest(int16_t **pcm);
+  */
+ size_t muse_hatch_turn_audio_wait(const int16_t *pcm, size_t frames, int wait_ms);
+ 
+-/* ---- Typed turns from the serial console (CONFIG_MUSE_HATCH only) ---- */
++/* ---- Typed turns from the serial console ---- */
+ 
+ /*
+- * Sends typed text to the chat. The reply isn't spoken or captioned: it goes to
+- * the console as it streams in, however long it is, one line per piece:
++ * Sends typed text to the chat. Takes `text` (malloc'd) and frees it either
++ * way; false = refused (not set up, or a turn is already running).
++ * CONFIG_MUSE_HATCH: the reply isn't spoken or captioned: it goes to the
++ * console as it streams in, however long it is, one line per piece:
+  *   @chat {"seq":N,"type":TYPE,...}
+  * TYPE is "sent" (bytes), "busy" (on: the agent is working), "text" (msg, text),
+  * "message_done" (msg, bytes), "done" (messages, complete) or "error" (text).
+- * tools/muse/chat.py reads them. Takes `text` (malloc'd) and frees it. A voice
+- * press ends a typed turn; a typed turn is refused while a voice turn runs.
++ * tools/muse/chat.py reads them. A voice press ends a typed turn.
++ * No-HATCH boards (muse_chat_link.c): the same typed JSON rides Link's
++ * session to /chat/stream and the reply returns as text only on the turn's
++ * own subscribe, driven by a small task; refused while a voice turn runs,
++ * and a voice press during it aborts it. The text is never logged.
+  */
+-void muse_hatch_text_turn(char *text);
++bool muse_hatch_text_turn(char *text);
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+ /* As muse_hatch_text_turn, and also drives the on-screen THINKING/SPEAKING
+  * avatar and paged reply captions on the WG1200 touchscreen. */
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index 7519c76..dcaddce 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -56,7 +56,7 @@ static const char *TAG = "muse_chat_link";
+ #define CHUNK_BYTES (STAGE_BYTES / 3 * 4)
+ #define ACK_MAX 2048
+ #define ROW_MAX 12288                   /* maximum subscription line gathered across frames */
+-#define TEXT_MAX 1024                   /* reply text kept for the captions */
++#define TEXT_MAX 512                    /* reply text kept for the captions (was 1024; FIX10: the four row_t buffers are BSS, and the smaller cap returns hole space the inbound TLS record allocation needs) */
+ #define EV_TEXT 72
+ /* A reply frame bigger than this board's session buffers: the session
+  * reconnects, and the reply is in the Muse app. */
+@@ -130,6 +130,12 @@ static struct {
+ #endif
+ } s_turn;
+ 
++/* A board-started typed turn (muse_hatch_text_turn) owns s_turn while it
++ * runs: turn_begin refuses during it, and the typed entry refuses while a
++ * voice turn runs. Set by the caller task before the text task starts,
++ * cleared by the text task on every exit. */
++static volatile bool s_text_busy;
++
+ /* ---- Subscription rows, read in place ---- */
+ 
+ typedef struct {
+@@ -862,6 +868,10 @@ bool muse_hatch_ready(void)
+ 
+ void muse_hatch_turn_begin(void)
+ {
++    if (s_text_busy) {
++        ESP_LOGW(TAG, "turn begin refused: typed text turn running");
++        return;
++    }
+     end_turn();
+     xQueueReset(s_events);
+     memset(&s_turn, 0, sizeof(s_turn));
+@@ -940,6 +950,188 @@ void muse_hatch_turn_cancel(void)
+     xQueueReset(s_events);
+ }
+ 
++/* ---- Typed text turn (serial debug: passport.ask) ----
++ * The session build's typed turn (muse_chat_session.cpp send_chat) posts
++ * {"node_id","message","output_modality":"text"} to /chat/stream. This is
++ * the same body over Link's session, in the voice turn's order (upload,
++ * then subscribe, then the ACK/reply machinery on_ack/on_row/pump). A
++ * dedicated task drives muse_hatch_turn_event because no voice task polls
++ * events during a board-started turn. The text is never logged; only its
++ * byte length. */
++
++/* Every req_send of the typed turn is preceded by this settle (see the
++ * pacing comment in text_turn_task). */
++#define TEXT_SEND_SETTLE_MS 500
++
++/* Sends text[0..len) JSON-escaped (whole escape units, flushed in pieces)
++ * on the open RX_NOTE request; false when a send fails. Bytes >= 0x20 other
++ * than quote/backslash pass through raw, UTF-8 included, as cJSON emits. */
++static bool text_send_escaped(const char *text, size_t len)
++{
++    char buf[256];
++    size_t n = 0;
++    for (size_t i = 0; i < len; i++) {
++        unsigned char c = (unsigned char)text[i];
++        char esc[8];
++        size_t en;
++        switch (c) {
++        case '"': memcpy(esc, "\\\"", 2); en = 2; break;
++        case '\\': memcpy(esc, "\\\\", 2); en = 2; break;
++        case '\n': memcpy(esc, "\\n", 2); en = 2; break;
++        case '\r': memcpy(esc, "\\r", 2); en = 2; break;
++        case '\t': memcpy(esc, "\\t", 2); en = 2; break;
++        default:
++            if (c < 0x20) {
++                en = (size_t)snprintf(esc, sizeof(esc), "\\u%04x", c);
++            } else {
++                esc[0] = (char)c;
++                en = 1;
++            }
++            break;
++        }
++        if (n + en > sizeof(buf)) {
++            vTaskDelay(pdMS_TO_TICKS(TEXT_SEND_SETTLE_MS));
++            if (!muse_link_req_send(s_stream[RX_NOTE], buf, n, false, 2000)) return false;
++            n = 0;
++        }
++        memcpy(buf + n, esc, en);
++        n += en;
++    }
++    if (n) {
++        vTaskDelay(pdMS_TO_TICKS(TEXT_SEND_SETTLE_MS));
++        if (!muse_link_req_send(s_stream[RX_NOTE], buf, n, false, 2000)) return false;
++    }
++    return true;
++}
++
++static void text_turn_task(void *arg)
++{
++    char *text = (char *)arg;
++    ESP_LOGI(TAG, "text turn: %u bytes", (unsigned)strlen(text));
++    /* Per-pool holes (the inbound record allocs INTERNAL|8BIT; the arena
++     * and this stack sit in retention): which pool holds the 8365 block. */
++    ESP_LOGI(TAG, "text turn holes: int8 largest %u, ret largest %u",
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_RETENTION));
++    bool sent = false;
++    if (s_turn.phase != T_IDLE) {
++        ESP_LOGW(TAG, "text turn refused: voice turn running");
++    } else {
++        end_turn();
++        xQueueReset(s_events);
++        memset(&s_turn, 0, sizeof(s_turn));
++        char head[MUSE_NOTE_HEAD_MAX];
++        head[0] = '{';
++        size_t hn = muse_chat_node_field(head + 1, sizeof(head) - 1, muse_chat_node_id());
++        static const char mid[] = "\"message\":\"";
++        static const char tail[] = "\",\"output_modality\":\"text\"}";
++        if (hn) {
++            hn += 1;
++            memcpy(head + hn, mid, sizeof(mid) - 1);
++            hn += sizeof(mid) - 1;
++        }
++        /* Same order as a voice turn (turn_begin uploads, turn_end queues
++         * subscribe right before the reply wait): the note body goes up
++         * first and subscribe opens last, so response batches arrive after
++         * the upload copies have drained. Every send is also settled
++         * TEXT_SEND_SETTLE_MS after the previous one: each queued op's copy
++         * and replay buffer (kept until the first response) plus RX buffers
++         * carve the one contiguous hole that the session task's per-record
++         * allocations (RX buffer sized to the arriving record, up to
++         * alloc(8365) for an 8192-byte batch; TX buffer 4437) draw from.
++         * Running the sends back-to-back starved those allocs (first FIX10
++         * tries: alloc(8365) failed over an 11-12 KB hole, and again over
++         * 9728 B with a debug card still on screen). Rows arriving before
++         * the ACK wait in s_pending as on the voice path; the reply itself
++         * only comes after the model thinks, well past subscribe. */
++        sent = hn && request(RX_NOTE, "POST", "/chat/stream", true, false);
++        if (sent) {
++            vTaskDelay(pdMS_TO_TICKS(TEXT_SEND_SETTLE_MS));
++            sent = muse_link_req_send(s_stream[RX_NOTE], head, hn, false, 2000);
++        }
++        if (sent) {
++            sent = text_send_escaped(text, strlen(text));   /* settles per flush */
++        }
++        if (sent) {
++            vTaskDelay(pdMS_TO_TICKS(TEXT_SEND_SETTLE_MS));
++            sent = muse_link_req_send(s_stream[RX_NOTE], tail, sizeof(tail) - 1, true, 2000);
++        }
++        if (sent) {
++            /* Longer settle before subscribe: the note's ACK record arrives
++             * alone (small alloc) before the subscribe open invites its own
++             * response batch; together in one 8192-byte batch they starved
++             * the RX alloc (drive run 2: alloc(8365) failed 371 ms after
++             * upload-done over a 14336 hole). */
++            vTaskDelay(pdMS_TO_TICKS(2500));
++            sent = request(RX_SUB, "POST", "/chat/subscribe", true, false);
++        }
++        if (sent) {
++            vTaskDelay(pdMS_TO_TICKS(TEXT_SEND_SETTLE_MS));
++            sent = muse_link_req_send(s_stream[RX_SUB], "{}", 2, true, SEND_WAIT_MS);
++        }
++        if (!sent) {
++            fail("CAN'T REACH MUSE");
++        } else {
++            s_turn.t_end = esp_timer_get_time();
++            s_turn.phase = T_ACK;
++            log_heap("text-upload-done");
++        }
++    }
++    free(text);
++    if (sent) {
++        /* Drive pump() (via turn_event) until the reply settles or fails.
++         * Event text is dropped unread: on_row logs the reply and end_turn
++         * stores it to history, exactly as for a voice reply. */
++        char ev[EV_TEXT];
++        int64_t deadline = s_turn.t_end + 180000000LL;
++        for (;;) {
++            muse_hatch_ev_t type = muse_hatch_turn_event(ev, sizeof(ev));
++            if (type == MUSE_HATCH_EV_DONE || type == MUSE_HATCH_EV_ERROR) break;
++            if (type == MUSE_HATCH_EV_NONE && s_turn.phase == T_IDLE) break; /* cancelled under us */
++            if (esp_timer_get_time() > deadline) {
++                ESP_LOGW(TAG, "text turn timed out");
++                muse_hatch_turn_cancel();
++                break;
++            }
++            if (type == MUSE_HATCH_EV_NONE) vTaskDelay(pdMS_TO_TICKS(50));
++        }
++    }
++    s_text_busy = false;
++    ESP_LOGI(TAG, "text turn stack free %u bytes",
++             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
++    vTaskDelete(NULL);
++}
++
++bool muse_hatch_text_turn(char *text)
++{
++    if (!text) return false;
++    if (!muse_hatch_ready() || s_turn.phase != T_IDLE || s_text_busy) {
++        ESP_LOGW(TAG, "text turn refused (%u bytes): not ready or busy", (unsigned)strlen(text));
++        free(text);
++        return false;
++    }
++    s_text_busy = true;
++    /* The stack must not come from the DMA-counted internal heap: the TX
++     * pump gate needs DMA free >= 16K, and a 6K internal stack drops this
++     * board under it until the sender times out (first FIX10 try: "request
++     * TX held" then CAN'T REACH MUSE). The retention bank is off that
++     * accounting, like the show_card arena (muse_ui.c). 2560 bytes: the
++     * measured high-water mark is ~1.6 KB, and every stack byte is hole
++     * the session's per-record allocations draw from during the turn. */
++    if (xTaskCreateWithCaps(text_turn_task, "muse_text", 2560, text, 4, NULL,
++                            MALLOC_CAP_8BIT | MALLOC_CAP_RETENTION) != pdPASS) {
++        s_text_busy = false;
++        free(text);
++        return false;
++    }
++    return true;
++}
++
++void muse_hatch_text_cancel(void)
++{
++    muse_hatch_turn_cancel();
++}
++
+ bool muse_hatch_incoming(void)
+ {
+     return false;   /* replies come on the turn's own session */
+diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
+index 0fc128a..eadd005 100644
+--- a/esp32/components/muse/muse_chat_session.cpp
++++ b/esp32/components/muse/muse_chat_session.cpp
+@@ -3627,16 +3627,19 @@ extern "C" void muse_session_call_wake(void)
+ }
+ #endif
+ 
+-extern "C" void muse_hatch_text_turn(char *text)
++extern "C" bool muse_hatch_text_turn(char *text)
+ {
+     cmd_t cmd{ CMD_TEXT, 0, text };
+     if (!s_cmds || !muse_hatch_configured()) {
+         muse_hatch_console("error", "MUSE NOT SET UP", nullptr);
+         free(text);
++        return false;
+     } else if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+         muse_hatch_console("error", "BUSY", nullptr);
+         free(text);
++        return false;
+     }
++    return true;
+ }
+ 
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index ce53c7b..f96e278 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -425,17 +425,22 @@ static bool s_notify_active;
+  * (caption_font's CJK fallback renders it); the WG1200 notify path's
+  * muse_text_to_ascii folding must not be copied here. */
+ #define PASSPORT_HISTORY_MAX 4
+-#define PASSPORT_HISTORY_TEXT_MAX 320
++/* Entry text cap (was 320): trimmed with the title/scratch/card sizes below
++ * (FIX10) so the arena leaves an 8365-byte contiguous hole at idle for the
++ * inbound TLS record; at 320 the hole measured 7424 and alloc(8365) failed
++ * at the first reply record, tearing the session down. Recall of long
++ * replies truncates at this cap instead. */
++#define PASSPORT_HISTORY_TEXT_MAX 160
+ #define PASSPORT_HISTORY_BROWSE_S 20
+ typedef struct {
+-    char title[65];
++    char title[33];
+     char text[PASSPORT_HISTORY_TEXT_MAX];
+     bool is_card;
+ } passport_history_t;
+ typedef struct {
+     muse_ui_card_t card;
+     passport_history_t hist[PASSPORT_HISTORY_MAX];
+-    char scratch[768];   /* rows+body+footer compose at render */
++    char scratch[192];   /* rows+body+footer compose at render (truncates tail) */
+     lv_font_t title_font;
+     lv_font_t big_font;
+ } passport_arena_t;
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index 8e0cbeb..41c54a1 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -137,14 +137,19 @@ void muse_ui_notify_hide(void);
+  * it now. The card is copied under the image mutex and applied on the next
+  * LVGL frame, like muse_ui_notify_show. */
+ #define MUSE_UI_CARD_MAX_ROWS 4
++/* Field sizes are the schema's per-field truncation caps (parse uses
++ * sizeof): title/subtitle 48, big/row 64, body 192, footer 32 bytes. They
++ * were trimmed in FIX10 (from 96/96/320/64) so the arena leaves the
++ * inbound TLS record's 8365-byte contiguous hole at idle; see muse_ui.c
++ * passport_arena_t. */
+ typedef struct {
+-    char title[97];
+-    char subtitle[97];
+-    char big[65];   /* the one enlarged line; "" for none */
+-    char rows[MUSE_UI_CARD_MAX_ROWS][97];
++    char title[49];
++    char subtitle[49];
++    char big[33];   /* the one enlarged line; "" for none */
++    char rows[MUSE_UI_CARD_MAX_ROWS][65];
+     int row_count;  /* 0..MUSE_UI_CARD_MAX_ROWS */
+-    char body[321];
+-    char footer[65];   /* small bottom line (source/time note); "" for none */
++    char body[193];
++    char footer[33];   /* small bottom line (source/time note); "" for none */
+     int duration_s;
+ } muse_ui_card_t;
+ bool muse_ui_card_show(const muse_ui_card_t *card);

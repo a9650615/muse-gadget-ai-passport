@@ -6,35 +6,48 @@
 # token 只讀自 ~/.config/muse-gadget/sdk_token，只寫進建置目錄的 sdkconfig，
 # 不印出、不入 log。
 #
-# ESP-IDF v6.0.3 路徑（擇一，環境變數優先）：
-#   IDF_PATH        -> $PROJ/.tools/esp-idf-v6.0.3 -> boss-desk 調查目錄 fallback
-#   IDF_TOOLS_PATH  -> $PROJ/.tools/.espressif    -> boss-desk 調查目錄 fallback
-# 2026-12-11 實際建置用的位置是 fallback（boss-desk/out/.../gadget-check/tools/）。
+# 路徑解析（環境變數優先，其次專案慣例位置；缺失時錯誤訊息指明怎麼補）：
+#   SDK_DIR        -> $PROJ/upstream/muse-gadget-sdk（可為 symlink）
+#   IDF_PATH       -> $PROJ/.tools/esp-idf-v6.0.3（可為 symlink）
+#   IDF_TOOLS_PATH -> $PROJ/.tools/.espressif -> ~/.espressif
+# 本機慣例：.tools/ 與 upstream/ 用 symlink 指向 boss-desk 調查目錄的既有
+# clone，腳本一律 canonicalize 後再用（建置快取以絕對路徑為鍵）。
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
-# SDK clone 位置：SDK_DIR 環境變數優先，缺省 upstream/muse-gadget-sdk。
-# 2026-12-11 實際建置用 boss-desk 調查目錄的 clone：
-#   SDK_DIR=~/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/muse-gadget-sdk
 SDK="${SDK_DIR:-$PROJ/upstream/muse-gadget-sdk}"
-# canonicalize（/home 與 /var/home 是同一目錄的兩個路徑）：既有建置快取裡的
-# python 路徑用 /var/home 那條，混用會被 CMake 以路徑不一致拒絕。
-FALLBACK_IDF="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/esp-idf-v6.0.3")"
-FALLBACK_TOOLS="$(readlink -f "$HOME/Projects/boss-desk/out/muse-recon-2026-12-10/gadget-check/tools/.espressif")"
 if [ -z "${IDF_PATH:-}" ]; then
-  if [ -f "$PROJ/.tools/esp-idf-v6.0.3/export.sh" ]; then IDF_PATH="$PROJ/.tools/esp-idf-v6.0.3"; else IDF_PATH="$FALLBACK_IDF"; fi
+  if [ -f "$PROJ/.tools/esp-idf-v6.0.3/export.sh" ]; then
+    IDF_PATH="$PROJ/.tools/esp-idf-v6.0.3"
+  else
+    echo "error: ESP-IDF v6.0.3 找不到。補法：把 IDF v6.0.3 放到 $PROJ/.tools/esp-idf-v6.0.3（或 symlink），或設 IDF_PATH=。" >&2
+    exit 1
+  fi
 fi
 if [ -z "${IDF_TOOLS_PATH:-}" ]; then
-  if [ -d "$PROJ/.tools/.espressif" ]; then IDF_TOOLS_PATH="$PROJ/.tools/.espressif"; else IDF_TOOLS_PATH="$FALLBACK_TOOLS"; fi
+  if [ -d "$PROJ/.tools/.espressif" ]; then
+    IDF_TOOLS_PATH="$PROJ/.tools/.espressif"
+  elif [ -d "$HOME/.espressif" ]; then
+    IDF_TOOLS_PATH="$HOME/.espressif"
+  else
+    echo "error: ESP-IDF tools 找不到。補法：idf_tools.py install（見 IDF 安裝文件）後重跑，或把 tools 目錄 symlink 到 $PROJ/.tools/.espressif，或設 IDF_TOOLS_PATH=。" >&2
+    exit 1
+  fi
 fi
+# canonicalize：.tools/upstream 常常是 symlink、/home 與 /var/home 是同一目錄，
+# 既有建置快取以絕對路徑為鍵，混用會被 CMake 以路徑不一致拒絕。
+SDK="$(readlink -f "$SDK")"
+IDF_PATH="$(readlink -f "$IDF_PATH")"
+IDF_TOOLS_PATH="$(readlink -f "$IDF_TOOLS_PATH")"
 export IDF_PATH IDF_TOOLS_PATH
 TOKEN_FILE="${MUSE_SDK_TOKEN_FILE:-$HOME/.config/muse-gadget/sdk_token}"
 BUILD_DIR="$SDK/esp32/build-muse-ai-passport"
 SDKCONFIG="$BUILD_DIR/sdkconfig"
 
-[ -d "$SDK" ] || { echo "missing SDK clone: $SDK (見 README)"; exit 1; }
-[ -f "$IDF_PATH/export.sh" ] || { echo "missing ESP-IDF v6.0.3: $IDF_PATH (設 IDF_PATH 或放 .tools/)"; exit 1; }
-[ -r "$TOKEN_FILE" ] || { echo "missing token file: $TOKEN_FILE"; exit 1; }
+[ -d "$SDK" ] || { echo "error: SDK clone 找不到: $SDK。補法：git clone https://github.com/facebookincubator/muse-gadget-sdk $PROJ/upstream/muse-gadget-sdk && git -C $PROJ/upstream/muse-gadget-sdk checkout 799c86f2ef4785d2f6da577400b65825ae059af3 && git -C $PROJ/upstream/muse-gadget-sdk apply $PROJ/patches/*.patch（或設 SDK_DIR=）。" >&2; exit 1; }
+[ -f "$IDF_PATH/export.sh" ] || { echo "error: ESP-IDF v6.0.3 找不到 export.sh: $IDF_PATH（設 IDF_PATH 或放 .tools/esp-idf-v6.0.3）。" >&2; exit 1; }
+ls "$IDF_TOOLS_PATH"/python_env/*/bin/python >/dev/null 2>&1 || { echo "error: IDF python env 不在 $IDF_TOOLS_PATH/python_env/。補法：. \"\$IDF_PATH/export.sh\" 後 idf_tools.py install，或設 IDF_TOOLS_PATH= 指向已安裝的 tools。" >&2; exit 1; }
+[ -r "$TOKEN_FILE" ] || { echo "error: SDK token 檔缺失: $TOKEN_FILE。補法：從 Muse App 複製 token 寫入該檔（權限 600），或設 MUSE_SDK_TOKEN_FILE=。" >&2; exit 1; }
 
 # token 注入建置目錄 sdkconfig（存在則替換 CONFIG_GADGET_SDK_TOKEN，不存在則建最小檔；
 # 其餘設定由 board.sh 的 SDKCONFIG_DEFAULTS 補齊）。不印 token。

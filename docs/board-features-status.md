@@ -10,6 +10,7 @@
 partition-table SHA `67b8fece…40b2` 與基線 identical）。
 實機證據在 `boss-desk/out/muse-recon-2026-12-10/gadget-flash/debug-20261211/`
 （`FIX7.md`、`build-fix7.log`、`flash-fix7.log`、`serial-fix7-*.log`）。
+其後增量（0011 資訊卡、0012 本機注入、0013 板子自發回合 `passport.ask`）見 `docs/show-card.md`；0013 時間線與模擬器評估見 `docs/FIX10.md`；實體 debug 一條龍見 `docs/debug-workflow.md`。
 
 ## 狀態總表
 

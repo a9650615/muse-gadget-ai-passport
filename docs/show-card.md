@@ -1,6 +1,6 @@
-# passport.show_card 資訊卡契約（2026-12-11，patch 0011＋0012）
+# passport.show_card 資訊卡契約（2026-12-11，patch 0011＋0012＋0013）
 
-範圍：`passport.show_card` 掛件指令＋上鍵回顧歷史，落在 patches `0011-passport-show-card-history-ai-passport.patch`（接續 0001–0010）；本機除錯注入見 patch `0012-passport-debug-inject-ai-passport.patch`（接續 0011）。掛接層原則見 `docs/hook-architecture.md` §2/§4，本文只寫這兩功能的契約與記憶體帳。
+範圍：`passport.show_card` 掛件指令＋上鍵回顧歷史，落在 patches `0011-passport-show-card-history-ai-passport.patch`（接續 0001–0010）；本機除錯注入見 patch `0012-passport-debug-inject-ai-passport.patch`（接續 0011）；板子自發文字回合 `passport.ask` 見 patch `0013-passport-ask-text-turn-ai-passport.patch`（接續 0012，見下「板子自發回合觸發」節）。掛接層原則見 `docs/hook-architecture.md` §2/§4，本文只寫這兩功能的契約與記憶體帳。
 
 ## 邊界（先講做不到什麼）
 
@@ -37,11 +37,11 @@
 
 | 欄位 | 型別 | 必填 | 語意與上限（UTF-8 bytes，超出截斷於字元邊界） |
 |---|---|---|---|
-| `title` | string | 否 | 主標題列（accent 色、Montserrat 20＋CJK fallback），上限 96 |
-| `subtitle` | string | 否 | 最上方小列（如日期），上限 96 |
-| `rows` | array | 否 | 每列 `{label?, value, big?}`；第一列 `big:true` 用大字（28），其餘文字列最多 4 列，超出回 `truncated:true`。每列合成文字上限 96 |
-| `body` | string | 否 | 下方段落，上限 320 |
-| `footer` | string | 否 | 最下方小字列（來源/時間），上限 64；單獨給 footer 不算內容 |
+| `title` | string | 否 | 主標題列（accent 色、Montserrat 20＋CJK fallback），上限 48（FIX10 由 96 縮） |
+| `subtitle` | string | 否 | 最上方小列（如日期），上限 48（FIX10 由 96 縮） |
+| `rows` | array | 否 | 每列 `{label?, value, big?}`；第一列 `big:true` 用大字（28）（其 label+value 合成上限 32），其餘文字列最多 4 列，超出回 `truncated:true`。每列合成文字上限 64（FIX10 由 96 縮） |
+| `body` | string | 否 | 下方段落，上限 192（FIX10 由 320 縮） |
+| `footer` | string | 否 | 最下方小字列（來源/時間），上限 32（FIX10 由 64 縮）；單獨給 footer 不算內容 |
 | `duration_s` | integer | 否 | 0–120，預設 20；0 = 直到按 talk、開選單或被新卡取代 |
 
 缺省與錯誤策略（寫明，不默默降規）：
@@ -80,7 +80,7 @@ AI Passport 三鍵在板定義 `key_edges`（`boards/board_ai_passport.c`）：O
 1. **Muse 回覆**：chat-link 回合在 `end_turn()`（`muse_chat_link.c`）時，若本回合收過 assistant 文字（`s_turn.replied`），把組裝完成的 `s_turn.text`（多則訊息以空白接合、上限 1024）交給 `muse_ui_history_push_reply()`。失敗回合不設 `replied`，錯誤字串不入歷史。
 2. **資訊卡**：每次 `muse_ui_card_show()` 成功複製卡面後，自動把卡面各列（subtitle、title、big、rows、body）以換行接合成一筆（`passport_hist_record_card_locked`）。與最新一筆完全相同者去重（title+text 相同不重複存）。
 
-每筆存：title（卡片標題，≤64B；回覆為空）＋扁平 text（≤319B，UTF-8 安全截斷）。回覆原始文字未经 `muse_text_to_caption` 折字，markdown 記號原樣保留。
+每筆存：title（卡片標題，≤32B；回覆為空，FIX10 由 64 縮）＋扁平 text（≤159B，UTF-8 安全截斷，FIX10 由 319 縮）。回覆原始文字未经 `muse_text_to_caption` 折字，markdown 記號原樣保留。
 
 ### 狀態機
 
@@ -112,15 +112,63 @@ AI Passport 三鍵在板定義 `key_edges`（`boards/board_ai_passport.c`）：O
 
 ### 安全邊界（寫明，不默默擴大暴露面）
 
-- **只接受實體序列埠輸入**：四字在 `run_command` 以 `!wireless` 閘守（`origin != MUSE_LINE_WIRED` 一律拒絕，未知來源 fail-closed），與 WG1200 `card.prompt` 的既有慣例相同。BLE CMD characteristic 寫入 `passport.*` 只會得到 `error: unknown command or bad value`；未加入 provisioning 清單、未開任何無線入口。
+- **只接受實體序列埠輸入**：0012 四字（0013 再加 `passport.ask`，見下節）在 `run_command` 以 `!wireless` 閘守（`origin != MUSE_LINE_WIRED` 一律拒絕，未知來源 fail-closed），與 WG1200 `card.prompt` 的既有慣例相同。BLE CMD characteristic 寫入 `passport.*` 只會得到 `error: unknown command or bad value`；未加入 provisioning 清單、未開任何無線入口。
 - **信任模型與 `wifi.pass` 相同**：USB 序列埠本來只有實體插線的人摸得到；同一解析器上早就有配網與 token 寫入指令。這組指令不寫 NVS、不改配網、不聯外，最壞效果是螢幕顯示一張卡或瀏覽本機歷史環。
-- **文字不入 log**：`report()` 把 `passport.card`/`passport.hist` 列入遮蔽清單（同 `wifi.pass`），log 只出計數與錯誤碼；`muse_ui` 新增的 hist 計數 log（`reply stored`、`step … queued`、`show n/N`）同樣只印數字。
+- **文字不入 log**：`report()` 把 `passport.card`/`passport.hist`（0013 起再加 `passport.ask`）列入遮蔽清單（同 `wifi.pass`），log 只出計數與錯誤碼；`muse_ui` 新增的 hist 計數 log（`reply stored`、`step … queued`、`show n/N`）同樣只印數字。
 - **保留在正式韌體（預設開）**：守衛只有 `CONFIG_MUSE_BOARD_AI_PASSPORT`（此板專屬）＋ wired-only 閘，沒有新增 Kconfig 旋鈕；之後 debug 還用得上，免重刷。關閉方式＝重建置時不 apply 0012。
 - **長度上限**：console 行緩衝 1024B，`>passport.card=` 前綴後 JSON 實用上限約 1 KB（短於 schema 的 2048B 總文字上限）——超長卡只能走 link.invoke；被截斷的 JSON 以 `invalid_params` 退回，不猜測。
 
 ### 證據範圍（誠實缺口）
 
-本地注入能證明 parse→render→history 全鏈（FIX9 四步實測，log 在 debug 目錄 `serial-fix9-*.log`），但證明不了「Muse 雲端實際呼叫」那一哩：模型是否照 register 的 help 組出合法 payload（rows 形狀、`big` 欄位等），仍需 Boss 在 Muse App 說一句話觸發、主 session 監聽 `passport hook: show_card shown` log 才能最終確認。回合中 `turn heap` 探針（`largest8 ≥ 8365`）亦仍待真實語音回合——debug 注入不模擬 turn。
+本地注入能證明 parse→render→history 全鏈（FIX9 四步實測，log 在 debug 目錄 `serial-fix9-*.log`）。「Muse 雲端實際呼叫」那一哩已由 `passport.ask` 板子自發回合補齊（FIX10，見下「板子自發回合觸發」節證據：模型照 help 組出合法 payload 並回 `shown:true`），不再需要 Boss 在 Muse App 觸發。回合中 `turn heap` 探針（`largest8 ≥ 8365`）已在文字回合實測（13824）；真實語音回合的探針仍待 Boss 實際講話一則（主 session 監聽 log）。
+
+## 板子自發回合觸發：passport.ask（patch 0013）
+
+背景：0012 驗收時還需要 Boss 在 Muse App 打字觸發 `passport.show_card`。本節讓板子自己在 aipc 上發起一則文字回合（序列埠注入），Muse 的 tool call 仍走正常 `link.invoke` 回到板子——全程不用手機。完整時間線（含六次失敗的斷點歸因）見 `docs/FIX10.md` §1，本節只寫契約與路徑。
+
+### 文字回合在本板走哪條路（查證結論）
+
+| 候選路徑 | 本板是否可用 | 證據 |
+|---|---|---|
+| `muse_chat_session.cpp` 的 `muse_hatch_text_turn`（PSRAM 板的 typed turn） | **否，未編入** | 本板 `CONFIG_MUSE_HATCH` 未設定（建置 `sdkconfig:3846`），`components/muse/CMakeLists.txt` 的 else 分支只編 `muse_chat_link.c`；session 版的 text turn 走自己的 Noise 連線＋5×64KB scratch，本板必 OOM |
+| 序列埠 `chat=`/`chat+=`（`muse_input.c` console parser） | **否，編譯排除** | `chat_line` 在 `#if CONFIG_MUSE_HATCH`（`muse_input.c:1938`）內，非 HATCH 時只回 `THIS BOARD CAN'T CHAT OVER SERIAL` |
+| `muse_ble` 既有指令表（`wifi.*`/`hatch.*`/`passport.card` 等） | 無一可達文字回合 | `run_command` 全表查證（`muse_ble.c:287` 起）：配網、token、音量、0012 四字，無 chat/text/ask 類 |
+| `muse_chat_link.c` 語音回合機器（note 上傳＋subscribe＋`pump`/`on_ack`/`on_row`） | **是，本次接法** | 它本來就用 Home Link session 打 `POST /chat/stream`＋`/chat/subscribe`（`muse_hatch_turn_begin:863`/`turn_end:906`），缺的只是 typed JSON 的入口 |
+
+typed JSON 照 session 版 `send_chat` 的形狀（`muse_chat_session.cpp:1713` 起）：`{"node_id":"…","message":"<text>","output_modality":"text"}`——無 `device` 欄（那是 spoken turn 才加）、無 `items` 檔案。送到同一個 `/chat/stream`、同一個 subscribe 回覆通道，ACK 與回覆行解析全數複用語音回合既有機器。
+
+### 指令契約
+
+| 指令（序列埠 `>` 前綴行） | 行為 | 回覆（log `cmd ... -> ...`） |
+|---|---|---|
+| `passport.ask=<text>` | 文字複製一份交給 `muse_hatch_text_turn`（link 版，見下）；板子發起 typed 回合，模型的 `passport.show_card` 呼叫經正常 invoke 回板 | `ok: text turn started (N bytes)`；空字串 → `error: passport.ask needs text`；未配對/未連線/語音回合進行中 → `error: text turn refused: not ready or busy` |
+
+- **閘門與遮蔽**：`!wireless`（只收實體序列埠，同 0012 四字）；`report()` 把 `passport.ask` 列入遮蔽清單（同 `wifi.pass`），log 只出長度與狀態；不寫 NVS。文字上限就是 console 行緩衝（1024B 含前綴），`passport.ask=` 後實用約 1000B。
+- **忙碌語意**：語音回合進行中拒絕（`error: text turn refused`）；ask 進行中按 talk，語音端拒絕並在 log 記 `turn begin refused: typed text turn running`（ask 期間不要按 talk，否則該次語音按壓空掉；既有語音流程不被寫壞）。
+- **完成語意**：回覆文字與語音回合相同——`on_row` 印 `reply after …`、`end_turn` 把回覆存入上鍵歷史環。invoke 若在回覆文字之前到（實測如此），歷史順序是「卡在前、回覆在後」，故最新一筆是回覆、`passport.up` 第二次（2/N、`card=1`）才是這張卡。
+- **介面變更**：`muse_hatch_text_turn` 回傳型別由 `void` 改 `bool`（false＝拒絕，`text` 仍由被呼叫方 free；早退路徑同步回 false）。既有呼叫方（`muse_input.c` 的 `chat_line`，PSRAM 板）忽略回傳值，不受影響；session 版實作機械式跟改（未在本板建置路徑，靠型別與呼叫點查證）。
+
+### 實作要點（muse_chat_link.c）
+
+- `text_turn_task`：retention bank stack 2560B（高水位實測用 ~1.6KB，log `text turn stack free`）。**不可**用內部 DMA heap stack：TX 閘要 DMA free ≥16K，6KB 內部 stack 會把它壓破（第一跑 `request TX held` → `CAN'T REACH MUSE`）。
+- JSON 邊組邊送：head（`muse_chat_node_field`＋`"message":"`）→ 跳脫後的文字（256B 堆疊緩衝分片，跳脫規則同 cJSON：引號/反斜線/控制字元 `\u00XX`，其餘原樣含 UTF-8）→ tail。無整包 malloc。
+- 順序照語音回合：先上傳 body、再開 subscribe（`turn_end` 的既有順序），每筆 `req_send` 前 settle 500ms，subscribe 前加 settle 2500ms（理由見記憶體帳 FIX10 段：讓 ACK 單獨到達、副本先排空）。
+- 完成驅動：`muse_hatch_turn_event` 輪詢跑既有 `pump`（ACK→rows→scroll→DONE），事件文字直接丟棄（回覆已由 `on_row` 印 log、`end_turn` 存歷史，與語音回合一致）。逾時 180s 自行 cancel。
+
+### 安全邊界與定位（是否留在正式韌體）
+
+- 信任模型與 0012 四字相同、守衛相同（`CONFIG_MUSE_BOARD_AI_PASSPORT`＋wired-only）：只有**實體插著 USB 線**的人能觸發，BLE 寫入一律 `unknown command`。同一解析器上早就有配網/token 指令，USB 實體接觸本來就是最高信任面；本指令不聯外寫入、不改配網，最壞效果是板子向 Muse 問一句話、模型決定要不要秀卡。
+- **保留在正式韌體（預設開）**：理由①`scripts/debug-drive.py` 的迴歸驗證靠它（`docs/debug-workflow.md`）；②之後的卡片/invoke 改動不用再找 Boss 在手機上配合觸發；在 aipc 上自己就能跑完「文字→invoke→顯示→歷史」全鏈。關閉方式同 0012：重建置時不 apply 0013。
+- 日常使用定位是**測試/自發用途**（本機除錯、自動提醒實驗的觸發點），不是使用者功能：使用者面仍是語音按鍵與 Muse App。真正的風險不在此旗標，而在「模型是否照 register help 呼叫」——0013 實測證明它會（下節證據）。
+
+### 證據（FIX10，2026-12-11）
+
+最終韌體（bin SHA-256 `5a5d3f65…`，大小仍 3,674,112）兩輪連續 PASS：
+
+1. 乾淨開機跑（`serial-fix10-ask8.log`）：`text turn holes: int8 largest 13824` → `invoke request: command=passport.show_card` → `passport hook: show_card shown big=1 rows=1 dur=30 trunc=0`（模型照 schema 填：big 白天列＋晚上文字列、duration 30，與 ask 文字要求一致）→ `reply after … 已顯示完成` → `reply stored count=2` → `passport.up` 讀回 `1/2 card=0`、`2/2 card=1`。
+2. 一條龍腳本跑（`serial-fix10-drive4.log`，前置有 debug 卡片還在屏上）：card/hist/ask/up/down 全 PASS（`scripts/debug-drive.py --skip-build`）。
+
+中間六跑的斷點（內部 stack 破 TX 閘、洞 7424<8365、RX 逐 record 分配與副本/卡片物件競爭）與逐項修法見 `docs/FIX10.md` §1。仍待真人語音回合的項目只剩回合中 `turn heap` 探針（本節的文字回合已有探針證據：upload-done 與 end 皆 `largest8 13824`，全程無 `alloc(8365) failed`）。
 
 ## 記憶體帳（實測迭代，bytes）
 
@@ -128,7 +176,7 @@ AI Passport 三鍵在板定義 `key_edges`（`boards/board_ai_passport.c`）：O
 
 | 項目 | 存放 | 大小 | 常駐 |
 |---|---|---|---|
-| 卡面副本＋歷史 4 筆＋render scratch＋字型複本 | 一塊 retention-bank heap（`s_parena`，`muse_ui_start` 一次配置，`MALLOC_CAP_8BIT\|MALLOC_CAP_RETENTION`） | ~3.6 KB | 是（retention bank） |
+| 卡面副本＋歷史 4 筆＋render scratch＋字型複本 | 一塊 retention-bank heap（`s_parena`，`muse_ui_start` 一次配置，`MALLOC_CAP_8BIT\|MALLOC_CAP_RETENTION`） | ~3.6 KB，FIX10 縮欄位後 ~1.8 KB | 是（retention bank） |
 | 卡片 LVGL 物件（容器＋4 label）＋文字 | 建於首次顯示、隱藏時刪除（`lv_obj_del`） | 顯示中 ~1.5 KB，隱藏 0 | 否 |
 | handler 暫存卡（calloc `muse_ui_card_t`） | heap，`queue_result` 前 free | ~1.1 KB 瞬時 | 否 |
 | noise_ctrl task stack 新增 | handler 本地變數（指標陣列等）＜200 B | — | 12 KB stack 本有 ~7 KB free |
@@ -140,7 +188,9 @@ AI Passport 三鍵在板定義 `key_edges`（`boards/board_ai_passport.c`）：O
 2. **縮小 BSS 版**（歷史 4×320＋卡面 ~1.0 KB，~2.7 KB）：session 起來，但 `link.register held: DMA free 16272 < 16384`，註冊被門檻擋下（`serial-fix8b-*`）。
 3. **現行版**：retention arena＋物件延遲建立/隱藏刪除。閒置通過：`sent link.register (3212 bytes)`、`link.register acked`、無 `alloc failed`/`CAN'T`，heartbeat `int=26K/7K ret=16K/7K dma=21K/7K`（FIX7 基線 `30K/12K, 19K/12K, 24K/12K`；`muse: ready` free 30464 vs FIX7 34136）。存活閘門（握手 4437、註冊 DMA 16384）皆過。
 
-回合中 `turn heap` 探針（`largest8`）尚未實測：以序列埠 console 注入 bench talk（`key=talk,MS`）三試皆未達解析器（USB CDC 路徑），故回合量測待 Boss 實際語音回合（主 session 監聽 log）。設計上新功能在回合進行中（turn 期間無卡片顯示需求）不配置 heap：歷史寫入只複製進已配置的 arena，卡片物件在 LISTENING 即刪除。判讀門檻：回合 `largest8` 應 ≥ 8,365（第一筆入站 TLS record 配置）且無 `alloc(8365) failed`/`CAN'T KEEP UP`；若低於此，arena 再縮（歷史 text 320→256、scratch 768→512 可再省 ~0.5 KB）。
+回合中 `turn heap` 探針：文字回合已實測（FIX10，`largest8 13824`，見下段）；語音回合仍未在本建置實測——以序列埠 console 注入 bench talk（`key=talk,MS`）三試皆未達解析器（USB CDC 路徑），故語音量測待 Boss 實際語音回合（主 session 監聽 log）。設計上新功能在回合進行中（turn 期間無卡片顯示需求）不配置 heap：歷史寫入只複製進已配置的 arena，卡片物件在 LISTENING 即刪除。判讀門檻：回合 `largest8` 應 ≥ 8,365（入站 TLS record 的逐筆分配，見下段）且無 `alloc(8365) failed`/`CAN'T KEEP UP`。
+
+**FIX10 洞帳（2026-12-11，patch 0013）**：0013 開發時實測閒置最大連續塊只有 7424 B < 8365，故文字回合（以及推定語音回覆）在第一個大批次到達時會 `alloc(8365) failed` 斷 session。機制（IDF v6.0.3 dynamic impl）：RX 緩衝依**到達 record 長度**逐筆分配（`esp_mbedtls_add_rx_buffer`，record 8192 → alloc 8365），TX 緩衝固定 4437（`MBEDTLS_SSL_OUT_BUFFER_LEN`）；server 會送 8192 的 tunnel 批次（即使 client 已宣告 max_fragment 4096，實測不被遵守）。修法是把洞加大到兩者與佇列副本錯峰後仍夠用：arena 欄位縮減（card title/subtitle 96→48、row 合成 96→64、big 合成 96→32、body 320→192、footer 64→32、歷史 text 320→160、歷史 title 64→32、scratch 768→192，arena ~3.6K→~1.8K）、chat_link `TEXT_MAX` 1024→512（四個 `row_t` 的 BSS 約還 2KB，回覆文字上限隨之 512）。量測：文字回合開始 `text turn holes: int8 largest 13824`（drive4 卡片在屏時亦 >8365 且全程無 alloc 失敗）。代價是 schema 截斷上限與歷史保留長度變小（上表已同步），屬可見的取捨、非默默降規。
 
 signed bin 仍 3,674,112 bytes（槽位餘量 389,120 不變），partition-table 與基線 identical（建置未動）。
 
@@ -149,4 +199,5 @@ signed bin 仍 3,674,112 bytes（槽位餘量 389,120 不變），partition-tabl
 - handler 與註冊在 `passport_hooks.inc`（`passport.show_card` 一列註冊），UI 渲染在 `muse_ui.c/.h`（`muse_ui_card_show/hide`、`muse_ui_history_*`，`CONFIG_MUSE_BOARD_AI_PASSPORT` 守衛），按鍵鉤在 `muse_input.c`（UP 分支＋aux 瀏覽攔截），回覆記錄鉤在 `muse_chat_link.c` `end_turn()`。WG1200 notify 及其它板別不動。
 - Patch 單包 `0011-passport-show-card-history-ai-passport.patch`（5 檔 +832 行）：兩功能共用 `muse_ui.c/.h` 同幾段程式，拆包需切 hunk 且中間版不可獨立建置，故合併一包；與 0001–0010 正交（檔案面：`muse_ui.c/.h`、`muse_input.c` 為 0001–0010 未觸碰，`muse_chat_link.c`/`passport_hooks.inc` 接續其上）。乾淨 `799c86f` 依序 apply 0001–0011 後 8 個受影響檔案與建置 tree `cmp` identical。
 - Patch `0012-passport-debug-inject-ai-passport.patch`（5 檔 +274/−172）：解析規則移入 `muse_ui.c` 成 `muse_ui_card_parse` 兩路共用（handler 只留回覆框架，行為與錯誤訊息不變）、`muse_ble.c` 加 wired-only 的 `passport.card/hist/up/down` 分派、`muse_ui.c/.h` 加計數 log。乾淨 `799c86f` 依序 apply 0001–0012 後 5 檔與建置 tree `cmp` identical。未 commit，留主 session 收尾。
+- Patch `0013-passport-ask-text-turn-ai-passport.patch`（6 檔 +261/−24）：`muse_chat_link.c` 加 link 版 `muse_hatch_text_turn`（typed JSON 走語音回合機器、subscribe-last、retention stack、`TEXT_MAX` 1024→512）、`muse_ble.c` 加 wired-only 的 `passport.ask` 分派與遮蔽、`muse_chat.h`/`muse_chat_session.cpp` 的 `muse_hatch_text_turn` 改回傳 `bool`、`muse_ui.c/.h` arena 欄位縮減（洞 7424→13824，見記憶體帳 FIX10 段；schema 截斷上限隨之改小）。乾淨 `799c86f` 依序 apply 0001–0013 後全部受影響檔案（13 檔＋`passport_hooks/`）與建置 tree `cmp` identical；bin 仍 3,674,112 bytes，SHA-256 `5a5d3f65…`（全文見 FIX10）。未 commit，留主 session 收尾。
 - 文件落點選擇：新寫本文（`docs/show-card.md`）而非補進 `hook-architecture.md`——該文是掛接層總綱（§4 checklist 通用），卡片契約＋歷史狀態機＋三迭記憶體證據屬功能規格，獨立成文並回指 §4。
