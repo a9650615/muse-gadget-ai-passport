@@ -20,6 +20,7 @@ partition-table SHA `67b8fece…40b2` 與基線 identical）。
 | 項2 `passport.ota` 掛件 + OTA_ENABLED/OTA_BOOT 開啟 | 完成並實機驗證（註冊宣告含兩掛件、開機無殘留 OTA 請求誤觸發）；**真正 OTA 下載觸發待 Boss 在場**（操作卡 §4） | 0010 |
 | 項3 OTA 託管預備（TLS 查證＋方案評估＋操作卡） | 完成（僅查證與準備，未對外開啟任何新服務） | —（文件） |
 | 即時語音、display.*、face.set、voice.configure、tunnel（SPIRAM 依賴） | 未做，原因維持盤點結論：本板無 PSRAM，低可行（firmware-extensibility §3.2/§3.6） | — |
+| 回覆 options widget 原生顯示（標記清理＋擷取＋LVGL 卡） | 完成並本機序列驗證（8/8）；選項送出未做（需按鍵 UX＋雲端驗證），`widget.state_updated` 未接（見 `docs/native-card-support.md`） | 0015 |
 | 主動漫遊階段二（§2.2 連線中弱訊號換網路） | 未做，選做維持：需要背景掃描與遲滯判斷，本輪 L3 狀態機沒有順手可含的實測方法，留在 §2.2 原案 | — |
 | voice toggle 編譯選項（`MUSE_VOICE_NOTE_TOGGLE`） | 未做，Boss 未要求 | — |
 

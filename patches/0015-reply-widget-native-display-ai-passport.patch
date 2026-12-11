@@ -1,0 +1,458 @@
+diff --git a/esp32/components/muse/muse_ble.c b/esp32/components/muse/muse_ble.c
+index 43fef63..c9efabb 100644
+--- a/esp32/components/muse/muse_ble.c
++++ b/esp32/components/muse/muse_ble.c
+@@ -223,7 +223,7 @@ static void report(const char *cmd, const char *v, const char *res)
+     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
+                   !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
+                   !strncmp(cmd, "passport.card", 13) || !strncmp(cmd, "passport.hist", 13) ||
+-                  !strncmp(cmd, "passport.ask", 12);
++                  !strncmp(cmd, "passport.ask", 12) || !strncmp(cmd, "passport.widget", 15);
+     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
+     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
+     muse_state_poke();
+@@ -248,7 +248,10 @@ static void report(const char *cmd, const char *v, const char *res)
+  * (muse_hatch_text_turn; on this Link build the typed JSON rides Home
+  * Link's session and the reply returns as text only), so a model tool call
+  * such as passport.show_card lands through the normal link.invoke path
+- * with no phone-side typing. All five are wired-only (!wireless in
++ * with no phone-side typing. passport.widget=<payload json> runs one
++ * reply payload through the subscription scanner and shows any captured
++ * options widget natively (muse_hatch_widget_inject), with no cloud turn.
++ * All six are wired-only (!wireless in
+  * run_command, the wg1200 card.prompt precedent): the USB console is
+  * physical access, the same trust as wifi.pass, and no BLE write can reach
+  * them. Card/reply/ask text is never logged (report() masks these commands
+@@ -435,6 +438,19 @@ static void run_command(char *cmd, muse_line_origin_t origin)
+                 }
+             }
+         }
++    } else if (!wireless && !strcmp(cmd, "passport.widget")) {
++        /* Local debug injection for the reply-widget display path: the
++         * payload rides the real subscription scanner (parse_row) and a
++         * captured option widget shows through the same
++         * muse_ui_card_show_pending_widget a real reply uses. No turn, no
++         * cloud. The wired line buffer caps the JSON (~1 KB). */
++        if (!v[0]) {
++            res = "error: passport.widget needs payload JSON";
++        } else if (muse_hatch_widget_inject(v)) {
++            res = "ok: widget card shown";
++        } else {
++            res = "error: widget inject failed: no valid option widget";
++        }
+ #endif
+ #if CONFIG_MUSE_MOTION_GESTURES
+     } else if (!strcmp(cmd, "motion.lift") && parse_int(v, 0, 1, &n)) {
+diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
+index cf4eb81..ee372e9 100644
+--- a/esp32/components/muse/muse_chat.h
++++ b/esp32/components/muse/muse_chat.h
+@@ -199,6 +199,12 @@ size_t muse_hatch_turn_audio_wait(const int16_t *pcm, size_t frames, int wait_ms
+  * and a voice press during it aborts it. The text is never logged.
+  */
+ bool muse_hatch_text_turn(char *text);
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Wired-debug only (muse_ble passport.widget): parse one reply payload
++ * JSON through the Link subscription scanner and show any captured
++ * options widget. No turn is started and nothing leaves the board. */
++bool muse_hatch_widget_inject(const char *payload_json);
++#endif
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+ /* As muse_hatch_text_turn, and also drives the on-screen THINKING/SPEAKING
+  * avatar and paged reply captions on the WG1200 touchscreen. */
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index 01d7177..a1cc510 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -109,6 +109,10 @@ static QueueHandle_t s_events;
+ /* Subscription callback state, always under s_rx_lock. Keep the two newest
+  * completed messages until the voice task drains them, including before ACK. */
+ static row_t s_row, s_delta, s_pending[2];
++/* [[hatch_widget:...]] stream filter state (under s_rx_lock; the marker can
++ * split across delta appends, so the held prefix lives here, not in a row) */
++static bool s_wm_in, s_wm_prev_bracket;
++static unsigned s_wm_prefix;
+ static unsigned s_pending_count;
+ static uint64_t s_last_seq;
+ static bool s_early_evicted, s_skipped_big;
+@@ -293,6 +297,109 @@ static bool read_field(scan_t *s, char *out, size_t cap)
+     return s->p < s->end && *s->p == '"' ? read_string(s, out, cap) : skip_value(s);
+ }
+ 
++/* Reply text on the wire can carry [[hatch_widget:<id>]] spans (the PSRAM
++ * build strips them from the caption in append_text; see
++ * muse_chat_session.cpp). Link replies must not show the raw marker on
++ * screen or in recall history: strip whole spans in place. An unclosed
++ * span cuts the text there, like upstream's remove_widget_marker. */
++static void strip_widget_markers(char *text)
++{
++    static const char marker[] = "[[hatch_widget:";
++    char *start;
++    while ((start = strstr(text, marker))) {
++        char *end = strstr(start + sizeof(marker) - 1, "]]");
++        if (end) {
++            memmove(start, end + 2, strlen(end + 2) + 1);
++        } else {
++            *start = '\0';
++        }
++    }
++}
++
++#ifndef MUSE_UI_CARD_MAX_ROWS
++#define MUSE_UI_CARD_MAX_ROWS 4
++#endif
++
++/* The payload's "widgets" array, one element at a time. Only kind:"option"
++ * widgets are kept (question title + text option labels, the shape
++ * muse_options_json.c reads on PSRAM boards); the last valid one wins, as
++ * upstream publishes only the last. On AI Passport the capture lands in
++ * muse_ui's retention slot and is shown natively when the reply completes;
++ * other boards parse-and-discard. A JSON-encoded-string "data" (which the
++ * PSRAM reader also accepts) is skipped here, not decoded. */
++static bool parse_widgets(scan_t *s)
++{
++    if (!expect(s, '[')) return skip_value(s);
++    skip_ws(s);
++    if (expect(s, ']')) return true;
++    do {
++        char kind[16] = "", wtitle[49] = "", dtitle[49] = "";
++        char labels[MUSE_UI_CARD_MAX_ROWS][65];
++        int n_labels = 0, total = 0;
++        if (!expect(s, '{')) return false;
++        skip_ws(s);
++        if (!expect(s, '}')) {
++            do {
++                char key[24];
++                skip_ws(s);
++                if (!read_string(s, key, sizeof(key)) || !expect(s, ':')) return false;
++                if (!strcmp(key, "kind")) {
++                    if (!read_field(s, kind, sizeof(kind))) return false;
++                } else if (!strcmp(key, "title")) {
++                    if (!read_field(s, wtitle, sizeof(wtitle))) return false;
++                } else if (!strcmp(key, "data")) {
++                    skip_ws(s);
++                    if (s->p < s->end && *s->p == '{') {
++                        s->p++;
++                        skip_ws(s);
++                        if (!expect(s, '}')) {
++                            do {
++                                char dkey[24];
++                                skip_ws(s);
++                                if (!read_string(s, dkey, sizeof(dkey)) || !expect(s, ':')) return false;
++                                if (!strcmp(dkey, "title")) {
++                                    if (!read_field(s, dtitle, sizeof(dtitle))) return false;
++                                } else if (!strcmp(dkey, "options")) {
++                                    if (!expect(s, '[')) return false;
++                                    skip_ws(s);
++                                    if (!expect(s, ']')) {
++                                        do {
++                                            total++;
++                                            if (n_labels < MUSE_UI_CARD_MAX_ROWS) {
++                                                if (!read_field(s, labels[n_labels], sizeof(labels[0]))) return false;
++                                                n_labels++;
++                                            } else if (!skip_value(s)) return false;
++                                            skip_ws(s);
++                                        } while (expect(s, ','));
++                                        if (!expect(s, ']')) return false;
++                                    }
++                                } else if (!skip_value(s)) return false;
++                                skip_ws(s);
++                            } while (expect(s, ','));
++                            if (!expect(s, '}')) return false;
++                        }
++                    } else if (!skip_value(s)) return false;
++                } else if (!skip_value(s)) return false;
++                skip_ws(s);
++            } while (expect(s, ','));
++            if (!expect(s, '}')) return false;
++        }
++        if (!strcmp(kind, "option") && n_labels > 0) {
++            strip_widget_markers(wtitle[0] ? wtitle : dtitle);
++            for (int i = 0; i < n_labels; i++) strip_widget_markers(labels[i]);
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++            const char *ptrs[MUSE_UI_CARD_MAX_ROWS];
++            for (int i = 0; i < n_labels; i++) ptrs[i] = labels[i];
++            muse_ui_widget_capture(wtitle[0] ? wtitle : dtitle, ptrs, n_labels, total);
++            ESP_LOGI(TAG, "widget captured: options=%d/%d title=%.32s",
++                     n_labels, total, wtitle[0] ? wtitle : dtitle);
++#endif
++        }
++        skip_ws(s);
++    } while (expect(s, ','));
++    return expect(s, ']');
++}
++
+ static bool parse_row(scan_t *s, row_t *r, scan_t *payload)
+ {
+     if (!expect(s, '{')) {
+@@ -333,6 +440,8 @@ static bool parse_row(scan_t *s, row_t *r, scan_t *payload)
+         } else if (!strcmp(key, "reply_to_message_id") || (!have_parent && !strcmp(key, "parent_message_id"))) {
+             ok = read_field(s, r->reply_to, sizeof(r->reply_to));
+             have_parent |= string && !strcmp(key, "reply_to_message_id");
++        } else if (!strcmp(key, "widgets")) {
++            ok = parse_widgets(s);
+         } else if (!strcmp(key, "display_text") || !strcmp(key, "content") || !strcmp(key, "text")) {
+             unsigned rank = !strcmp(key, "display_text") ? 3 : !strcmp(key, "content") ? 2 : 1;
+             ok = string && rank >= text_rank ? read_field(s, r->text, sizeof(r->text)) : skip_value(s);
+@@ -387,6 +496,58 @@ static void text_append(char *out, size_t cap, const char *text)
+     out[used + n] = 0;
+ }
+ 
++/* text_append with [[hatch_widget:...]] spans filtered out, across chunk
++ * boundaries: the held marker prefix (s_wm_*) survives between streamed
++ * appends, and a mismatch flushes the held characters before the current
++ * one, mirroring append_text in muse_chat_session.cpp. */
++static const char s_widget_marker[] = "[[hatch_widget:";
++
++static void wm_reset(void)
++{
++    s_wm_in = s_wm_prev_bracket = false;
++    s_wm_prefix = 0;
++}
++
++static void wm_emit(char *out, size_t cap, char c)
++{
++    char b[2] = { c, '\0' };
++    text_append(out, cap, b);
++}
++
++static void text_append_clean(char *out, size_t cap, const char *text)
++{
++    for (const char *p = text; *p; p++) {
++        char c = *p;
++        if (s_wm_in) {
++            if (s_wm_prev_bracket && c == ']') {
++                s_wm_in = s_wm_prev_bracket = false;
++            } else {
++                s_wm_prev_bracket = c == ']';
++            }
++            continue;
++        }
++        if (c == s_widget_marker[s_wm_prefix]) {
++            if (++s_wm_prefix == sizeof(s_widget_marker) - 1) {
++                s_wm_in = true;
++                s_wm_prev_bracket = false;
++                s_wm_prefix = 0;
++            }
++            continue;
++        }
++        if (s_wm_prefix == 2 && c == '[') {   /* "[[[": the last two can open */
++            wm_emit(out, cap, '[');
++            continue;
++        }
++        for (unsigned i = 0; i < s_wm_prefix; i++) wm_emit(out, cap, s_widget_marker[i]);
++        s_wm_prefix = 0;
++        if (c == '[') {
++            s_wm_prefix = 1;
++            continue;
++        }
++        wm_emit(out, cap, c);
++    }
++}
++
+ /* Called with the receive lock held; never waits on the voice task. */
+ static void subscription_event(void)
+ {
+@@ -403,10 +564,12 @@ static void subscription_event(void)
+         if (strcmp(s_delta.msg, s_row.msg)) {
+             memset(&s_delta, 0, sizeof(s_delta));
+             strlcpy(s_delta.msg, s_row.msg, sizeof(s_delta.msg));
++            wm_reset();
+         }
++        if (start) wm_reset();
+         if (s_row.reply_to[0]) strlcpy(s_delta.reply_to, s_row.reply_to, sizeof(s_delta.reply_to));
+         if (append) {
+-            text_append(s_delta.text, sizeof(s_delta.text), s_row.text);
++            text_append_clean(s_delta.text, sizeof(s_delta.text), s_row.text);
+         }
+         return;
+     }
+@@ -416,6 +579,8 @@ static void subscription_event(void)
+         if (!s_row.reply_to[0]) strlcpy(s_row.reply_to, s_delta.reply_to, sizeof(s_row.reply_to));
+     }
+     if (!related(&s_row) || !s_row.text[0]) return;
++    strip_widget_markers(s_row.text);   /* full/done rows carry whole spans */
++    wm_reset();
+     if (!user) strlcpy(s_row.event, "message.assistant", sizeof(s_row.event));
+     s_row.ready = true;
+     /* Coalesce the done event and persisted full message, including before ACK. */
+@@ -715,6 +880,12 @@ static void on_row(row_t *r)
+         muse_review_store(s_turn.review, r->text);
+ #endif
+         ESP_LOGI(TAG, "reply after %.2fs: %.80s", (esp_timer_get_time() - s_turn.t_end) / 1e6, r->text);
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++        /* A reply-carried options widget captured during the stream shows
++         * natively now that its row is on the voice task (the caption text
++         * keeps scrolling underneath; history records card then reply). */
++        muse_ui_card_show_pending_widget(r->text);
++#endif
+         if (!s_turn.replied) {
+             s_turn.t_show = esp_timer_get_time();
+         }
+@@ -1128,6 +1299,28 @@ static void text_turn_task(void *arg)
+     vTaskDelete(NULL);
+ }
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Wired-debug seam for the reply-widget display path (passport.widget in
++ * muse_ble.c): run one payload JSON object through the same parse_row
++ * scanner the subscription stream uses, then show any captured options
++ * widget exactly as on_row does at reply completion. No turn, no cloud:
++ * this exercises scanner+capture+render only, not turn correlation. The
++ * payload text is never logged (the capture/show logs carry the cleaned
++ * title prefix and counts, like the truncated reply log). */
++bool muse_hatch_widget_inject(const char *payload_json)
++{
++    if (!payload_json || !payload_json[0] || !s_rx_lock) return false;
++    xSemaphoreTake(s_rx_lock, portMAX_DELAY);
++    memset(&s_row, 0, sizeof(s_row));
++    s_row.ready = true;
++    scan_t scan = { payload_json, payload_json + strlen(payload_json) };
++    bool ok = parse_row(&scan, &s_row, NULL);
++    bool shown = ok && muse_ui_card_show_pending_widget(s_row.text[0] ? s_row.text : NULL);
++    xSemaphoreGive(s_rx_lock);
++    return shown;
++}
++#endif
++
+ bool muse_hatch_text_turn(char *text)
+ {
+     if (!text) return false;
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index f96e278..a699f61 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -443,6 +443,15 @@ typedef struct {
+     char scratch[192];   /* rows+body+footer compose at render (truncates tail) */
+     lv_font_t title_font;
+     lv_font_t big_font;
++    /* Captured reply options widget awaiting native display (patch 0015):
++     * title + option labels copied by muse_ui_widget_capture from the
++     * chat-link RX context; rendered by muse_ui_card_show_pending_widget
++     * at reply completion. Retention-bank only, like the rest here. */
++    char widget_title[49];
++    char widget_labels[MUSE_UI_CARD_MAX_ROWS][65];
++    uint8_t widget_count;   /* labels kept (<= MUSE_UI_CARD_MAX_ROWS) */
++    uint8_t widget_total;   /* options the widget carried */
++    bool widget_pending;
+ } passport_arena_t;
+ static passport_arena_t *s_parena;
+ static muse_ui_card_t *s_pcard_buf;    /* &s_parena->card, once allocated */
+@@ -5025,6 +5034,8 @@ bool muse_ui_card_parse(const struct cJSON *params_in, muse_ui_card_t *out,
+     return true;
+ }
+ 
++static void passport_card_commit_locked(int duration_s);
++
+ bool muse_ui_card_show(const muse_ui_card_t *card)
+ {
+     if (!s_ready || !s_image_mutex || !card) {
+@@ -5044,16 +5055,82 @@ bool muse_ui_card_show(const muse_ui_card_t *card)
+     if (s_pcard_buf->row_count > MUSE_UI_CARD_MAX_ROWS) {
+         s_pcard_buf->row_count = MUSE_UI_CARD_MAX_ROWS;
+     }
++    passport_card_commit_locked(card->duration_s);
++    xSemaphoreGive(s_image_mutex);
++    return true;
++}
++
++/* Shared show tail (image mutex held, s_pcard_buf filled): record the card
++ * in recall history and queue it for the next LVGL frame. */
++static void passport_card_commit_locked(int duration_s)
++{
+     passport_hist_record_card_locked();
+     s_hist_browse_age = -1;   /* a fresh card replaces any recalled entry */
+     atomic_store(&s_hist_browsing, false);
+-    s_pcard_expire_us = card->duration_s > 0
+-        ? esp_timer_get_time() + (int64_t)card->duration_s * 1000000LL
++    s_pcard_expire_us = duration_s > 0
++        ? esp_timer_get_time() + (int64_t)duration_s * 1000000LL
+         : 0;
+     s_pcard_pending_show = true;
+     s_pcard_pending_hide = false;
+     muse_state_set_asleep(false);
+     muse_state_poke();
++}
++
++/* Copy a string into a fixed arena field, cut on a UTF-8 boundary. */
++static void passport_copy_field(char *out, size_t cap, const char *text)
++{
++    if (!cap) return;
++    out[0] = '\0';
++    if (!text) return;
++    size_t n = strlen(text);
++    if (n >= cap) {
++        n = cap - 1;
++        while (n && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
++    }
++    memcpy(out, text, n);
++    out[n] = '\0';
++}
++
++void muse_ui_widget_capture(const char *title, const char *const *labels,
++                            int count, int total)
++{
++    if (!s_ready || !s_image_mutex || !s_parena || count <= 0) return;
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    passport_copy_field(s_parena->widget_title, sizeof(s_parena->widget_title), title);
++    int kept = count > MUSE_UI_CARD_MAX_ROWS ? MUSE_UI_CARD_MAX_ROWS : count;
++    for (int i = 0; i < kept; i++) {
++        passport_copy_field(s_parena->widget_labels[i],
++                            sizeof(s_parena->widget_labels[i]), labels ? labels[i] : NULL);
++    }
++    s_parena->widget_count = (uint8_t)kept;
++    s_parena->widget_total = (uint8_t)(total > 0 ? total : count);
++    s_parena->widget_pending = true;
++    xSemaphoreGive(s_image_mutex);
++}
++
++bool muse_ui_card_show_pending_widget(const char *fallback_title)
++{
++    if (!s_ready || !s_image_mutex) return false;
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    if (!s_parena || !s_pcard_buf || !s_parena->widget_pending
++        || s_parena->widget_count <= 0) {
++        xSemaphoreGive(s_image_mutex);
++        return false;
++    }
++    memset(s_pcard_buf, 0, sizeof(*s_pcard_buf));
++    passport_copy_field(s_pcard_buf->title, sizeof(s_pcard_buf->title),
++                        s_parena->widget_title[0] ? s_parena->widget_title : fallback_title);
++    for (int i = 0; i < s_parena->widget_count; i++) {
++        passport_copy_field(s_pcard_buf->rows[i], sizeof(s_pcard_buf->rows[i]),
++                            s_parena->widget_labels[i]);
++    }
++    s_pcard_buf->row_count = s_parena->widget_count;
++    ESP_LOGI(TAG, "widget card shown options=%u total=%u title=%.32s",
++             s_parena->widget_count, s_parena->widget_total, s_pcard_buf->title);
++    s_parena->widget_pending = false;
++    s_parena->widget_count = 0;
++    passport_card_commit_locked(0);   /* until talk/menu/new card, like an
++                                         * unanswered options question upstream */
+     xSemaphoreGive(s_image_mutex);
+     return true;
+ }
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index 41c54a1..9b5af8a 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -175,6 +175,19 @@ typedef struct {
+ } muse_ui_card_parse_t;
+ bool muse_ui_card_parse(const struct cJSON *params, muse_ui_card_t *out,
+                         muse_ui_card_parse_t *res);
++/* Native display of a reply-carried options widget (the PSRAM boards'
++ * muse_options shape: a question title plus text option labels riding in
++ * the message payload's "widgets" array). muse_ui_widget_capture copies
++ * one widget into the retention arena slot (called from the chat-link RX
++ * context; the last valid widget wins, as upstream). At reply completion
++ * muse_ui_card_show_pending_widget renders the captured widget as an info
++ * card (title, up to MUSE_UI_CARD_MAX_ROWS option rows, shown until a talk
++ * press/menu/new card) and clears the slot; the fallback title (the reply
++ * text) is used when the widget carried none. Display only: picking an
++ * option and submitting it back is not implemented on this board. */
++void muse_ui_widget_capture(const char *title, const char *const *labels,
++                            int count, int total);
++bool muse_ui_card_show_pending_widget(const char *fallback_title);
+ /* Recall history (the board's up key): every completed chat reply and every
+  * shown card is kept in a small static ring (no heap, allocated at link
+  * time). muse_ui_history_push_reply is called from any task when a reply
