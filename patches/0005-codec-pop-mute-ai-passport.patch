@@ -1,0 +1,89 @@
+diff --git a/esp32/components/muse/muse_audio.c b/esp32/components/muse/muse_audio.c
+index 5f3e699..0a99a2e 100644
+--- a/esp32/components/muse/muse_audio.c
++++ b/esp32/components/muse/muse_audio.c
+@@ -310,8 +310,16 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
+         }
+         s_want_open = true;
+     }
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* Amp always on (see open_locked): no volume step reaches it unmuted
++     * at boot either. */
++    if (s_open && s_spk) esp_codec_dev_set_out_mute(s_spk, true);
++#endif
+     muse_audio_set_volume(volume);
+     muse_audio_set_mic_gain(mic_gain_db);
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    if (s_open && s_spk) esp_codec_dev_set_out_mute(s_spk, false);
++#endif
+     speech_chain_init();
+ 
+     float rc = 1.0f / (2.0f * (float)M_PI * HPF_HZ);
+@@ -322,6 +330,22 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
+     return ESP_OK;
+ }
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* This board's amp is always on (pa_pin -1, no audio_power hook), so a codec
++ * power transition reaches the speaker unmasked: the driver unmutes as it
++ * opens and the volume then steps to the user's, and at close it mutes a
++ * live DAC. Either step passes the DAC's DC offset through the amp as a
++ * pop. Keep the DAC muted and at volume 0 across the transition, flushing
++ * silence first so no stale DMA samples replay at reopen, and unmute only
++ * once the volume is set. */
++static void flush_silence(void)
++{
++    static const int16_t zeros[MUSE_AUDIO_CHUNK];
++    muse_audio_write_chained(zeros, MUSE_AUDIO_CHUNK);
++    muse_audio_write_chained(zeros, MUSE_AUDIO_CHUNK);
++}
++#endif
++
+ /* Codecs closed: their supply up, open, the settings applied, the amp on;
+  * or, if they won't open, the supply down again (open_codecs closes the
+  * speaker if the mic fails, and the amp is still off). Call with the lock. */
+@@ -329,11 +353,19 @@ static void open_locked(void)
+ {
+     codec_power(true);
+     if (open_codecs() == ESP_OK) {
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++        /* open_codecs unmuted the DAC (at the volume 0 the close left);
++         * mute it again until the user's volume is applied below. */
++        if (s_spk) esp_codec_dev_set_out_mute(s_spk, true);
++#endif
+         apply_volume(muse_settings_volume());
+         apply_mic_gain(muse_audio_mic_gain());
+         if (muse_board->audio_power) {
+             muse_board->audio_power(true);
+         }
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++        if (s_spk) esp_codec_dev_set_out_mute(s_spk, false);
++#endif
+     } else {
+         codec_power(false);
+     }
+@@ -367,6 +399,16 @@ void muse_audio_power(bool on)
+     if (on) {
+         open_locked();
+     } else {
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++        /* Amp always on: play the DMA out to silence, then take the gain
++         * down before muting, so neither step reaches the speaker. The
++         * volume 0 also persists in the device for the next open. */
++        flush_silence();
++        if (s_spk) {
++            esp_codec_dev_set_out_vol(s_spk, 0);
++            esp_codec_dev_set_out_mute(s_spk, true);
++        }
++#endif
+         if (muse_board->audio_power) {
+             muse_board->audio_power(false);
+         }
+@@ -725,6 +767,7 @@ void muse_audio_chirp(int rising)
+ #endif
+     enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000 };
+     static int16_t buf[N];
++    ESP_LOGI(TAG, "chirp %s", rising ? "up" : "down");
+     float f0 = rising ? 620.0f : 980.0f;
+     float f1 = rising ? 1180.0f : 560.0f;
+     float phase = 0;

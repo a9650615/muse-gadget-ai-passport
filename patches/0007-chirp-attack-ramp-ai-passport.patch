@@ -1,0 +1,16 @@
+diff --git a/esp32/components/muse/muse_audio.c b/esp32/components/muse/muse_audio.c
+index 0a99a2e..290723d 100644
+--- a/esp32/components/muse/muse_audio.c
++++ b/esp32/components/muse/muse_audio.c
+@@ -775,7 +775,10 @@ void muse_audio_chirp(int rising)
+         float x = (float)i / N;
+         float f = f0 + (f1 - f0) * x;
+         phase += 2.0f * (float)M_PI * f / MUSE_AUDIO_RATE;
+-        float env = (x < 0.1f ? x / 0.1f : 1.0f) * (1.0f - x) * (1.0f - x);
++        /* Raised-cosine attack (was a 9 ms linear ramp): no slope kinks at
++         * onset, where the release pop was reported. Peak/decay unchanged. */
++        float attack = x < 0.25f ? 0.5f * (1.0f - cosf((float)M_PI * x / 0.25f)) : 1.0f;
++        float env = attack * (1.0f - x) * (1.0f - x);
+         /* A touch of the 3rd harmonic for a soft 8-bit flavour. */
+         float s = sinf(phase) + 0.3f * sinf(3.0f * phase);
+         buf[i] = (int16_t)(s * env * 7000.0f);

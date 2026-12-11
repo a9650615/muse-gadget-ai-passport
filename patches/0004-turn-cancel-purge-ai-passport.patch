@@ -1,0 +1,137 @@
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index 1de2209..d618abc 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -31,6 +31,7 @@
+ #include <string.h>
+ 
+ #include "cJSON.h"
++#include "esp_heap_caps.h"
+ #include "esp_log.h"
+ #include "esp_random.h"
+ #include "esp_timer.h"
+@@ -561,15 +562,26 @@ static void emit(muse_hatch_ev_t type, const char *text)
+     xQueueSend(s_events, &ev, 0);
+ }
+ 
++/* Per-turn heap probe: on this board the pump's gates read the same numbers,
++ * so a turn that leaves the heap lower or more fragmented than it found it
++ * shows up here directly, one line per turn end and begin. */
++static void log_heap(const char *where)
++{
++    ESP_LOGI(TAG, "turn heap %s: dma free/largest %u/%u, largest8 %u",
++             where, (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
++}
++
+ static void end_turn(void)
+ {
+     drop(RX_NOTE);
+     drop(RX_SUB);
+-    free(s_turn.stage);
+-    free(s_turn.chunk);
+-    s_turn.stage = NULL;
+-    s_turn.chunk = NULL;
++    /* stage/chunk stay allocated for the next turn (see turn_begin): freeing
++     * and re-taking 3.6 KB every turn carves the same scarce hole up
++     * turn after turn, and the largest block the pump needs shrinks with it. */
+     s_turn.phase = T_IDLE;
++    log_heap("end");
+ }
+ 
+ static void fail(const char *why)
+@@ -832,18 +844,26 @@ bool muse_hatch_ready(void)
+ 
+ void muse_hatch_turn_begin(void)
+ {
++    /* Keep stage/chunk across turns: taken once, they are carved from the
++     * heap as it is at the first turn instead of re-carving the hole the
++     * request queue and the reply gather also use, every turn. */
++    uint8_t *stage = s_turn.stage;
++    char *chunk = s_turn.chunk;
+     end_turn();
+     xQueueReset(s_events);
+     memset(&s_turn, 0, sizeof(s_turn));
++    s_turn.stage = stage;
++    s_turn.chunk = chunk;
+ #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+     s_turn.review = muse_review_turn();
+ #endif
+-    s_turn.stage = malloc(STAGE_BYTES);
+-    s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
++    if (!s_turn.stage) s_turn.stage = malloc(STAGE_BYTES);
++    if (!s_turn.chunk) s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
+     if (!s_turn.stage || !s_turn.chunk) {
+         fail("OUT OF MEMORY");
+         return;
+     }
++    log_heap("begin");
+     char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+     size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+     if (!head_len || !request(RX_NOTE, "POST", "/chat/stream", true, false)
+@@ -890,10 +910,7 @@ void muse_hatch_turn_end(void)
+         fail("CAN'T KEEP UP");
+         return;
+     }
+-    free(s_turn.stage);
+-    free(s_turn.chunk);
+-    s_turn.stage = NULL;
+-    s_turn.chunk = NULL;
++    /* stage/chunk are kept for the next turn (see muse_hatch_turn_begin). */
+     s_turn.t_end = esp_timer_get_time();
+     s_turn.phase = T_ACK;
+ }
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index ff4a567..00a19db 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -5513,8 +5513,46 @@ extern "C" bool noise_ctrl_req_send(int64_t id, const void *data, size_t len,
+ 
+ extern "C" void noise_ctrl_req_cancel(int64_t id) {
+     if (!s_req_q || id < REQ_STREAM_BASE) return;
+-    req_op op = {req_op_kind::Cancel, false, id, nullptr, 0, nullptr, nullptr, 0, false, nullptr, false};
+-    req_put(op, pdMS_TO_TICKS(100));
++    // Drop this stream's queued ops first, in place: a Cancel queued behind a
++    // full queue, or dropped when its wait expires while the DMA gates hold
++    // the pump, leaves the queued copies in place and then (once pumped) a
++    // stream slot in s_req_streams that nothing ever clears: REQ_MAX_STREAMS
++    // is 3, so each such failure permanently costs a slot and later turns
++    // fail with no free stream. Purging frees the queued bytes now, which is
++    // part of what lets the pump's gates open again. Other streams' ops go
++    // back in their original order; an Open dropped here fails its caller
++    // exactly as req_end_all drops one.
++    req_op op;
++    req_op keep[REQ_QUEUE_LEN];
++    int nkeep = 0, dropped = 0;
++    while (req_take(&op)) {
++        if (op.id == id) {
++            req_drop(op);
++            dropped++;
++        } else if (nkeep < REQ_QUEUE_LEN) {
++            keep[nkeep++] = op;
++        } else {
++            req_drop(op);   // unreachable: the queue holds at most REQ_QUEUE_LEN
++        }
++    }
++    for (int i = 0; i < nkeep; i++) {
++        if (!req_put(keep[i], 0)) {
++            ESP_LOGW(TAG, "request %lld: cancel purge could not requeue request %lld's op; failing it",
++                     (long long)id, (long long)keep[i].id);
++            req_drop(keep[i]);
++        }
++    }
++    if (dropped) {
++        ESP_LOGI(TAG, "request %lld: cancel dropped %d queued op(s)", (long long)id, dropped);
++    }
++    req_op cop = {req_op_kind::Cancel, false, id, nullptr, 0, nullptr, nullptr, 0, false, nullptr, false};
++    if (!req_put(cop, pdMS_TO_TICKS(100))) {
++        // The purge just emptied the queue, so this is a race with another
++        // producer, not the gated pump: say so instead of losing the cancel
++        // silently. The slot then clears on the stream's response or when
++        // the session ends (req_streams_end).
++        ESP_LOGW(TAG, "request %lld: cancel could not be queued after purge", (long long)id);
++    }
+ }
+ 
+ // What a reply frame leaves for its body in SVC_FRAME_SCRATCH, after the

@@ -1,0 +1,64 @@
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index d618abc..8091207 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -577,9 +577,15 @@ static void end_turn(void)
+ {
+     drop(RX_NOTE);
+     drop(RX_SUB);
+-    /* stage/chunk stay allocated for the next turn (see turn_begin): freeing
+-     * and re-taking 3.6 KB every turn carves the same scarce hole up
+-     * turn after turn, and the largest block the pump needs shrinks with it. */
++    /* stage/chunk are freed here and at upload-done (turn_end), never held
++     * into the reply wait: the first inbound TLS record of a reply needs an
++     * ~8.4 KB contiguous block, and retaining 3.6 KB through T_ACK leaves
++     * the pump's TX traffic to carve the only hole that fits it (serial12
++     * turns C/D: Dynamic Impl alloc(8365) failed, session torn down). */
++    free(s_turn.stage);
++    free(s_turn.chunk);
++    s_turn.stage = NULL;
++    s_turn.chunk = NULL;
+     s_turn.phase = T_IDLE;
+     log_heap("end");
+ }
+@@ -844,21 +850,14 @@ bool muse_hatch_ready(void)
+ 
+ void muse_hatch_turn_begin(void)
+ {
+-    /* Keep stage/chunk across turns: taken once, they are carved from the
+-     * heap as it is at the first turn instead of re-carving the hole the
+-     * request queue and the reply gather also use, every turn. */
+-    uint8_t *stage = s_turn.stage;
+-    char *chunk = s_turn.chunk;
+     end_turn();
+     xQueueReset(s_events);
+     memset(&s_turn, 0, sizeof(s_turn));
+-    s_turn.stage = stage;
+-    s_turn.chunk = chunk;
+ #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+     s_turn.review = muse_review_turn();
+ #endif
+-    if (!s_turn.stage) s_turn.stage = malloc(STAGE_BYTES);
+-    if (!s_turn.chunk) s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
++    s_turn.stage = malloc(STAGE_BYTES);
++    s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
+     if (!s_turn.stage || !s_turn.chunk) {
+         fail("OUT OF MEMORY");
+         return;
+@@ -910,7 +909,15 @@ void muse_hatch_turn_end(void)
+         fail("CAN'T KEEP UP");
+         return;
+     }
+-    /* stage/chunk are kept for the next turn (see muse_hatch_turn_begin). */
++    /* The final chunk is queued and each queued op owns its copy, so
++     * stage/chunk are dead here. Free them before the reply wait (see
++     * end_turn): T_ACK then holds no turn buffers against the heap hole
++     * the first reply record is allocated from. */
++    free(s_turn.stage);
++    free(s_turn.chunk);
++    s_turn.stage = NULL;
++    s_turn.chunk = NULL;
++    log_heap("upload-done");
+     s_turn.t_end = esp_timer_get_time();
+     s_turn.phase = T_ACK;
+ }
