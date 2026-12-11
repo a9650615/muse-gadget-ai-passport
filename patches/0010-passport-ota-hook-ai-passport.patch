@@ -1,0 +1,268 @@
+diff --git a/esp32/components/passport_hooks/include/passport_hooks.inc b/esp32/components/passport_hooks/include/passport_hooks.inc
+index 50611ac..9d67a14 100644
+--- a/esp32/components/passport_hooks/include/passport_hooks.inc
++++ b/esp32/components/passport_hooks/include/passport_hooks.inc
+@@ -22,6 +22,7 @@
+ // return through queue_result() exactly once.
+ 
+ #include <string.h>
++#include <stdlib.h>
+ 
+ #include "esp_netif.h"
+ #include "esp_wifi.h"
+@@ -30,20 +31,29 @@
+ // main's Wi-Fi readers are C; noise_control.cpp is C++, so their headers must
+ // come in with C linkage (as config_store.h does at the top of that file).
+ // network_proxy.h / wifi_known_auth.h above are already included, so their
+-// include guards keep this block to declarations only.
++// include guards keep this block to declarations only. ota.h + the
++// app_start_remote_ota declaration (main/app.h:43, mirrored here so this
++// translation unit does not pull app.h's C++-linkage copies) serve the
++// passport.ota hook; the shared updater stays the only download path.
+ extern "C" {
+ #include "wifi_known.h"
+ #include "wifi_mgr.h"
++#include "ota.h"
++bool app_start_remote_ota(const char *url, bool force, ota_status_cb cb, void *user);
+ }
+ 
+ typedef void (*passport_hook_handler_t)(const cJSON *params,
+                                         noise_ctrl_session_generation_t generation,
+                                         const char *request_id);
+ 
++typedef cJSON *(*passport_hook_params_t)(void);   // required/optional schema, or NULL
++
+ typedef struct {
+     const char *name;    // link.invoke command name (passport.* namespace)
+     const char *help;    // link.register commands_v2 description, kept terse
+     passport_hook_handler_t handler;
++    passport_hook_params_t required;   // NULL: no required params
++    passport_hook_params_t optional;   // NULL: no optional params
+ } passport_hook_t;
+ 
+ // ---- passport.wifi_status ---------------------------------------------------
+@@ -143,6 +153,176 @@ static void passport_wifi_status_handler(const cJSON *params,
+     queue_result(generation, request_id, result);
+ }
+ 
++// ---- passport.ota -----------------------------------------------------------
++// Remote firmware update through the shared updater (main/ota.c). The
++// handler only collects url+force and hands them to app_start_remote_ota(),
++// which reserves the setup operation gate: false answers busy at once;
++// true means admitted and the terminal outcome arrives exactly once through
++// passport_ota_done() (possibly inline, before the call returns — the
++// context is the callback's from that moment). With CONFIG_HOMEHUB_OTA_BOOT
++// the outcome is "restarting" and the download runs in the next boot, ahead
++// of the session's RAM. The URL itself is never logged (signed URLs carry
++// tokens in their query); only its host is.
++typedef struct {
++    noise_ctrl_session_generation_t generation;
++    char *request_id;   // owned copy; freed by the callback (or the busy path)
++} passport_ota_ctx_t;
++
++static const char *passport_ota_result_name(ota_result_t result) {
++    switch (result) {
++        case OTA_RESULT_APPLIED: return "applied";
++        case OTA_RESULT_SKIPPED: return "skipped";
++        case OTA_RESULT_FAILED: return "failed";
++        case OTA_RESULT_UNSUPPORTED: return "unsupported";
++        case OTA_RESULT_REFUSED: return "refused";
++        case OTA_RESULT_RESTARTING: return "restarting";
++    }
++    return "unknown";
++}
++
++static void passport_ota_done(const ota_event_t *ev, void *user) {
++    passport_ota_ctx_t *ctx = (passport_ota_ctx_t *)user;
++    const char *name = ev ? passport_ota_result_name(ev->result) : "failed";
++    bool ok = ev && (ev->result == OTA_RESULT_APPLIED
++                     || ev->result == OTA_RESULT_RESTARTING);
++    ESP_LOGI(TAG, "passport hook: ota %s: %s", name,
++             ev && ev->detail ? ev->detail : "");
++    cJSON *payload = cJSON_CreateObject();
++    cJSON *result = cJSON_CreateObject();
++    if (payload && result) {
++        cJSON_AddBoolToObject(payload, "accepted", true);
++        cJSON_AddStringToObject(payload, "result", name);
++        if (ev && ev->detail) cJSON_AddStringToObject(payload, "detail", ev->detail);
++        if (ev && ev->new_version) cJSON_AddStringToObject(payload, "new_version", ev->new_version);
++        if (ev && ev->running_version) cJSON_AddStringToObject(payload, "running_version", ev->running_version);
++        cJSON_AddBoolToObject(result, "ok", ok);
++        cJSON_AddItemToObject(result, "payload", payload);
++    } else {
++        cJSON_Delete(payload);
++        cJSON_Delete(result);
++        result = nullptr;
++    }
++    if (ctx) queue_result(ctx->generation, ctx->request_id, result);
++    if (ctx) {
++        free(ctx->request_id);
++        free(ctx);
++    }
++}
++
++// The URL's host for one log line: never userinfo, path, query or fragment.
++static void passport_ota_host(const char *url, char *out, size_t cap) {
++    const char *begin = strstr(url, "://");
++    begin = begin ? begin + 3 : url;
++    const char *authority_end = begin;
++    while (*authority_end && *authority_end != '/' && *authority_end != '?'
++           && *authority_end != '#') {
++        authority_end++;
++    }
++    const char *at = begin;
++    const char *host = begin;
++    while (at < authority_end) {
++        if (*at == '@') host = at + 1;
++        at++;
++    }
++    size_t n = 0;
++    while (host + n < authority_end && n + 1 < cap) {
++        out[n] = host[n];
++        n++;
++    }
++    if (cap) out[n] = '\0';
++    if (!n) snprintf(out, cap, "(no host)");
++}
++
++static void passport_ota_handler(const cJSON *params,
++                                 noise_ctrl_session_generation_t generation,
++                                 const char *request_id) {
++    cJSON *url_item = params ? cJSON_GetObjectItem(params, "url") : nullptr;
++    if (!cJSON_IsString(url_item) || !url_item->valuestring
++        || !url_item->valuestring[0]) {
++        cJSON *result = cJSON_CreateObject();
++        if (result) {
++            cJSON *error = cJSON_AddObjectToObject(result, "error");
++            cJSON_AddBoolToObject(result, "ok", false);
++            if (error) {
++                cJSON_AddStringToObject(error, "code", "missing_param");
++                cJSON_AddStringToObject(error, "message", "url is required (an https:// image URL)");
++            }
++            queue_result(generation, request_id, result);
++        }
++        return;
++    }
++    const char *url = url_item->valuestring;
++    bool force = cJSON_IsTrue(cJSON_GetObjectItem(params, "force"));
++    char host[64];
++    passport_ota_host(url, host, sizeof(host));
++    ESP_LOGI(TAG, "passport hook: ota requested host=%s force=%d", host, (int)force);
++
++    passport_ota_ctx_t *ctx = (passport_ota_ctx_t *)calloc(1, sizeof(*ctx));
++    if (ctx) {
++        ctx->generation = generation;
++        const char *rid = request_id ? request_id : "";
++        size_t rid_len = strlen(rid) + 1;
++        ctx->request_id = (char *)malloc(rid_len);
++        if (ctx->request_id) memcpy(ctx->request_id, rid, rid_len);
++    }
++    if (!ctx || !ctx->request_id) {
++        free(ctx);
++        cJSON *result = cJSON_CreateObject();
++        if (result) {
++            cJSON *error = cJSON_AddObjectToObject(result, "error");
++            cJSON_AddBoolToObject(result, "ok", false);
++            if (error) {
++                cJSON_AddStringToObject(error, "code", "out_of_memory");
++                cJSON_AddStringToObject(error, "message", "could not start the update");
++            }
++            queue_result(generation, request_id, result);
++        }
++        return;
++    }
++    if (!app_start_remote_ota(url, force, passport_ota_done, ctx)) {
++        // Busy: no callback will run, so this path owns the context and
++        // the reply (docs/product-integration.md, product control commands).
++        ESP_LOGW(TAG, "passport hook: ota busy (operation gate held elsewhere)");
++        free(ctx->request_id);
++        free(ctx);
++        cJSON *payload = cJSON_CreateObject();
++        cJSON *result = cJSON_CreateObject();
++        if (payload && result) {
++            cJSON_AddBoolToObject(payload, "accepted", false);
++            cJSON_AddStringToObject(payload, "error", "busy");
++            cJSON_AddBoolToObject(result, "ok", false);
++            cJSON_AddItemToObject(result, "payload", payload);
++            queue_result(generation, request_id, result);
++        } else {
++            cJSON_Delete(payload);
++            cJSON_Delete(result);
++        }
++        return;
++    }
++    // Admitted: passport_ota_done owns ctx now (it may already have run).
++}
++
++static cJSON *passport_ota_required_params(void) {
++    cJSON *required = cJSON_CreateObject();
++    if (required) {
++        cJSON_AddItemToObject(required, "url",
++            string_param("https:// URL of the signed firmware image for this board."));
++    }
++    return required;
++}
++
++static cJSON *passport_ota_optional_params(void) {
++    cJSON *optional = cJSON_CreateObject();
++    cJSON *force = optional ? cJSON_CreateObject() : nullptr;
++    if (force) {
++        cJSON_AddStringToObject(force, "type", "boolean");
++        cJSON_AddStringToObject(force, "description",
++            "Install even when the image version is not newer than the running one (default false).");
++        cJSON_AddItemToObject(optional, "force", force);
++    }
++    return optional;
++}
++
+ // ---- registry ---------------------------------------------------------------
+ 
+ static const passport_hook_t s_passport_hooks[] = {
+@@ -150,7 +330,16 @@ static const passport_hook_t s_passport_hooks[] = {
+       "Report Wi-Fi diagnostics: connected (SSID, RSSI dBm, channel, IP), the "
+       "network being joined if any, and the saved networks (SSID, auth kind, "
+       "hidden, proxy kind/host/port). Read-only; no passwords. No params.",
+-      passport_wifi_status_handler },
++      passport_wifi_status_handler, nullptr, nullptr },
++    { "passport.ota",
++      "Start a firmware OTA from an https image URL via the shared updater "
++      "and its operation gate; with OTA_BOOT the device restarts and "
++      "installs on the next boot. Params: url (required), force (optional, "
++      "default false). Replies busy when another operation owns the gate; "
++      "the terminal result (restarting/applied/failed/refused/skipped/"
++      "unsupported) arrives asynchronously.",
++      passport_ota_handler, passport_ota_required_params,
++      passport_ota_optional_params },
+ };
+ 
+ static bool passport_hooks_safe_mode(void) {
+@@ -166,7 +355,8 @@ static void passport_hooks_register_commands(cJSON *commands) {
+     if (passport_hooks_safe_mode()) return;
+     for (size_t i = 0; i < sizeof(s_passport_hooks) / sizeof(s_passport_hooks[0]); i++) {
+         add_command(commands, s_passport_hooks[i].name, s_passport_hooks[i].help,
+-                    nullptr, nullptr);
++                    s_passport_hooks[i].required ? s_passport_hooks[i].required() : nullptr,
++                    s_passport_hooks[i].optional ? s_passport_hooks[i].optional() : nullptr);
+     }
+ }
+ 
+diff --git a/esp32/devices/sdkconfig.muse-ai-passport b/esp32/devices/sdkconfig.muse-ai-passport
+index 8492f37..d79169b 100644
+--- a/esp32/devices/sdkconfig.muse-ai-passport
++++ b/esp32/devices/sdkconfig.muse-ai-passport
+@@ -32,8 +32,13 @@ CONFIG_LV_FONT_MONTSERRAT_12=y
+ CONFIG_MUSE_CJK_FONT=y
+ 
+ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_8mb.csv"
+-# An update's download would need RAM the session already uses; untested here.
+-CONFIG_HOMEHUB_OTA_ENABLED=n
++# OTA on, but only in boot mode: a download beside the running session needs
++# RAM the session already uses (this board has no PSRAM; ~10 KB largest free
++# mid-turn). HOMEHUB_OTA_BOOT runs it in its own boot before the session
++# takes memory, via app_start_remote_ota() (passport.ota). USB flashing
++# stays the fallback; see docs/hook-architecture.md §5 in the passport repo.
++CONFIG_HOMEHUB_OTA_ENABLED=y
++CONFIG_HOMEHUB_OTA_BOOT=y
+ CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+ CONFIG_ESPTOOLPY_FLASHSIZE="8MB"

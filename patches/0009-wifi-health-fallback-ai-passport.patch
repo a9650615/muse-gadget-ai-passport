@@ -1,0 +1,300 @@
+diff --git a/esp32/main/app.c b/esp32/main/app.c
+index 09d2add..9e83cd9 100644
+--- a/esp32/main/app.c
++++ b/esp32/main/app.c
+@@ -669,9 +669,12 @@ static bool join_cancelled(bool *cancelled) {
+ // WIFI_JOIN_TRIES within timeout_ms. led: show joining on the LED. joined gets
+ // the network's name (WIFI_KNOWN_SSID_MAX + 1 bytes). Cancelled by setup, it
+ // stops before its next scan or attempt and is APP_WIFI_BUSY. Needs an
+-// internal-RAM stack (NVS).
++// internal-RAM stack (NVS). exclude_ssid (NULL: no exclusion) names one saved
++// network this round must not join: the L3 health probe's just-condemned
++// network (wifi_health_tick()).
+ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
+-                                           bool led, char *joined) {
++                                           bool led, char *joined,
++                                           const char *exclude_ssid) {
+     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+     wifi_known_list_t *list = malloc(sizeof(*list));
+     wifi_scan_entry_t *seen = malloc(WIFI_JOIN_SCAN_MAX * sizeof(*seen));
+@@ -692,12 +695,26 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
+         tries = 1;   // nothing to join: a failure, not a network out of range
+         goto done;
+     }
++    // The excluded network counts as already tried: the scan and by-name
++    // loops below skip tried ones, and the first-network fast paths check
++    // ex_first. -1: no exclusion (or it isn't saved).
++    int ex_idx = -1;
++    if (exclude_ssid && exclude_ssid[0]) {
++        ex_idx = find_saved_network(list, exclude_ssid);
++        if (ex_idx < 0) {
++            for (int i = 0; i < list->count; i++) {
++                if (strcmp(list->nets[i].ssid, exclude_ssid) == 0) { ex_idx = i; break; }
++            }
++        }
++        if (ex_idx >= 0) tried[ex_idx] = true;
++    }
+     if (join_cancelled(&cancelled)) goto done;
+     // Stops wifi_mgr's own reconnect attempts, which would take the radio
+     // from the scans below and churn while no network is in range.
+     if (!wifi_mgr_is_connected()) wifi_mgr_disconnect();
+ 
+     if (mode == JOIN_FIRST) {
++        if (ex_idx == 0) { tries = 1; goto done; }   // excluded: nothing to join
+         restore_wifi_channel_hint(list->nets[0].ssid);
+         tries = 1;
+         ok = saved_network_joinable(&list->nets[0])
+@@ -713,7 +730,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
+     // (wifi_mgr_connect), and the probe and the scan below follow. The cap
+     // leaves time for a slow DHCP: a shorter one re-triggered the connect
+     // while DHCP was still running.
+-    if (mode == JOIN_ANY && saved_network_joinable(&list->nets[0])
++    if (mode == JOIN_ANY && ex_idx != 0 && saved_network_joinable(&list->nets[0])
+         && wifi_mgr_has_cached_ap(list->nets[0].ssid, list->nets[0].auth, WIFI_QUICK_MIN_RSSI)) {
+         if (join_cancelled(&cancelled)) goto done;
+         restore_wifi_channel_hint(list->nets[0].ssid);
+@@ -727,7 +744,7 @@ static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
+ 
+     if (join_cancelled(&cancelled)) goto done;
+     channel = saved_wifi_channel(list->nets[0].ssid);
+-    if (channel && mode == JOIN_ANY && saved_network_joinable(&list->nets[0])) {
++    if (channel && mode == JOIN_ANY && ex_idx != 0 && saved_network_joinable(&list->nets[0])) {
+         // A probe on one channel takes a moment; a full scan takes seconds.
+         n = join_scan(deadline, seen, channel, list->nets[0].ssid);
+         scanned = n >= 0;
+@@ -4592,7 +4609,7 @@ static void link_keep_wifi(void) {
+     char joined[WIFI_KNOWN_SSID_MAX + 1];
+     atomic_store(&s_background_join, true);   // setup may cancel it (provision_gate_take())
+     app_wifi_join_t result = join_saved_networks(LINK_WIFI_JOIN_TIMEOUT_MS, JOIN_ANY,
+-                                                 true, joined);
++                                                 true, joined, NULL);
+     atomic_store(&s_background_join, false);
+     operation_gate_give();
+     if (result == APP_WIFI_JOINED) {
+@@ -4670,6 +4687,165 @@ static void wifi_trial_tick(void) {
+     operation_gate_give();
+ }
+ 
++// ---- L3 health fallback -----------------------------------------------------
++// A saved network that joins (L2 fine, IP held) but reaches nobody (captive
++// portal, dead upstream) is otherwise retried forever on that same network:
++// the keeper only re-picks while disconnected, and muse_keep_vm_session()
++// retries the VM in place. wifi_trial_tick() covers that only for a network
++// a setup just saved. This tick covers established networks, with the
++// trial's own criterion: joined WIFI_HEALTH_US ago with no VM session and
++// no API answer since the join.
++//
++// Probe round: snapshot the saved list, condemn the current network (by its
++// snapshot index), disconnect and join excluding it. A landed network that
++// is not condemned gets the same WIFI_HEALTH_US to answer; answering accepts
++// the new order (the join already moved the working network first, demoting
++// the condemned one; nothing is deleted). Condemned again, it joins the
++// condemned set and the probe moves on. With every saved network condemned,
++// or no joinable next network, the snapshot order is put back and the tick
++// cools down before judging again. A person's own edit or forget drops the
++// snapshot without putting it back (wifi_health_reset()), as a trial ends.
++//
++// Resident state is a snapshot pointer, the condemned network's name, up to
++// WIFI_KNOWN_MAX snapshot indices and two timestamps: ~100 B. The snapshot
++// itself is the heap copy the join machinery already allocates per round.
++
++#define WIFI_HEALTH_US (2LL * 60 * 1000 * 1000)          // == WIFI_TRIAL_US
++#define WIFI_HEALTH_COOLDOWN_US (5LL * 60 * 1000 * 1000) // after a failed round
++#define WIFI_HEALTH_JOIN_MS 20000                        // the keeper's share
++
++static wifi_known_list_t *s_health_before;   // snapshot while a round runs
++static char s_health_bad[WIFI_KNOWN_SSID_MAX + 1];  // last condemned network
++static uint8_t s_health_condemned[WIFI_KNOWN_MAX];  // snapshot indices
++static uint8_t s_health_condemned_count;
++static int64_t s_health_cooldown_until_us;
++
++static void wifi_health_reset(void) {
++    if (s_health_before) {
++        wifi_known_drop(s_health_before);
++        s_health_before = NULL;
++    }
++    s_health_bad[0] = '\0';
++    s_health_condemned_count = 0;
++    s_health_cooldown_until_us = 0;
++}
++
++static int health_snapshot_index(const char *ssid) {
++    if (!s_health_before) return -1;
++    for (int i = 0; i < s_health_before->count; i++) {
++        if (strcmp(s_health_before->nets[i].ssid, ssid) == 0) return i;
++    }
++    return -1;
++}
++
++static bool health_condemned_has(int idx) {
++    for (int i = 0; i < s_health_condemned_count; i++) {
++        if (s_health_condemned[i] == idx) return true;
++    }
++    return false;
++}
++
++static void health_condemn(const char *ssid) {
++    int idx = health_snapshot_index(ssid);
++    if (idx >= 0 && !health_condemned_has(idx)
++        && s_health_condemned_count < WIFI_KNOWN_MAX) {
++        s_health_condemned[s_health_condemned_count++] = (uint8_t)idx;
++    }
++    snprintf(s_health_bad, sizeof(s_health_bad), "%s", ssid);
++}
++
++// Whether Muse answers over the joined network, the trial tick's criterion.
++static bool health_answering(int64_t joined_us) {
++    return noise_ctrl_is_connected() || vm_api_last_answer_us() >= joined_us;
++}
++
++static void wifi_health_tick(void) {
++    if (!config_is_provisioned() || !config_setup_complete()) return;
++    if (!wifi_mgr_is_connected()) return;   // L2 loss is the keeper's job
++    char trial[WIFI_KNOWN_SSID_MAX + 1];
++    if (wifi_known_trial_ssid(trial, sizeof(trial))) return;   // trial owns it
++    int64_t joined = wifi_mgr_connected_at_us();
++    if (!joined) return;
++    char on[WIFI_KNOWN_SSID_MAX + 1] = "";
++    if (!wifi_mgr_connected_ssid(on, sizeof(on))) return;
++    int64_t now = esp_timer_get_time();
++    if (health_answering(joined)) {
++        if (s_health_before) {
++            ESP_LOGI(TAG, "Wi-Fi %s answers again; keeping the probed order (%s demoted)",
++                     on, s_health_bad[0] ? s_health_bad : on);
++            wifi_health_reset();
++        }
++        return;
++    }
++    if (now - joined < WIFI_HEALTH_US) return;   // grace: the VM may be waking
++    if (now < s_health_cooldown_until_us) return;
++    if (!operation_gate_try()) return;   // busy: next tick
++    // Again under the gate: the join may have changed under us.
++    joined = wifi_mgr_connected_at_us();
++    if (!joined || !wifi_mgr_connected_ssid(on, sizeof(on))
++        || health_answering(joined)) {
++        operation_gate_give();
++        return;
++    }
++    if (now - joined < WIFI_HEALTH_US) {
++        operation_gate_give();
++        return;
++    }
++    if (!s_health_before) {
++        s_health_before = wifi_known_snapshot();
++        if (!s_health_before) {
++            ESP_LOGW(TAG, "Wi-Fi health: no memory for a snapshot; skipping this round");
++            operation_gate_give();
++            return;
++        }
++    }
++    health_condemn(on);
++    ESP_LOGW(TAG, "Wi-Fi %s connected but Muse unresponsive for %llds; probing the next saved network",
++             on, (long long)(WIFI_HEALTH_US / 1000000));
++    wifi_mgr_disconnect();
++    bool landed = false;
++    char exclude[WIFI_KNOWN_SSID_MAX + 1];
++    snprintf(exclude, sizeof(exclude), "%s", on);
++    // Each pass excludes one condemned network; landing on another condemned
++    // one (the join only excludes one by name) condemns it onward. Bounded
++    // by the snapshot size so two dead networks cannot ping-pong forever.
++    for (int attempt = 0; attempt < s_health_before->count && !landed; attempt++) {
++        char joined_ssid[WIFI_KNOWN_SSID_MAX + 1] = "";
++        app_wifi_join_t r = join_saved_networks(WIFI_HEALTH_JOIN_MS, JOIN_ANY,
++                                                true, joined_ssid, exclude);
++        if (r != APP_WIFI_JOINED) break;
++        ui_set_wifi(joined_ssid);
++        ui_set_status("wifi_connected");
++        led_status_set_state(LED_STATE_WIFI_CONNECTED);
++        persist_connected_wifi_channel();
++        if (config_is_provisioned()) xSemaphoreGive(s_muse_joined);
++        int idx = health_snapshot_index(joined_ssid);
++        if (idx < 0 || !health_condemned_has(idx)) {
++            ESP_LOGI(TAG, "Wi-Fi health: probing %s (excluded %s)", joined_ssid, exclude);
++            landed = true;
++            break;
++        }
++        ESP_LOGW(TAG, "Wi-Fi health: %s also unresponsive this round; probing on", joined_ssid);
++        health_condemn(joined_ssid);
++        snprintf(exclude, sizeof(exclude), "%s", joined_ssid);
++        wifi_mgr_disconnect();
++    }
++    if (!landed) {
++        ESP_LOGW(TAG, "Wi-Fi health: no working saved network; restoring the saved order");
++        if (!wifi_known_put_back(s_health_before)) {
++            ESP_LOGW(TAG, "Wi-Fi health: couldn't restore the saved order");
++            wifi_known_drop(s_health_before);
++        }
++        s_health_before = NULL;
++        s_health_bad[0] = '\0';
++        s_health_condemned_count = 0;
++        s_health_cooldown_until_us = esp_timer_get_time() + WIFI_HEALTH_COOLDOWN_US;
++        wifi_mgr_disconnect();
++        atomic_store(&s_link_wifi_left, true);   // Link rejoins; Muse's keeper does by itself
++    }
++    operation_gate_give();
++}
++
+ #if CONFIG_MUSE_GADGET_BLE_AUDIO
+ // A gadget's re-provisioning a power cut stopped (restored: boot put its old
+ // setup back): its network goes too, as a setup that failed puts the networks
+@@ -4692,6 +4868,7 @@ static void put_back_cut_resetup_wifi(bool restored) {
+ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidden) {
+     if (!ssid || !ssid[0]) {
+         wifi_known_forget_all();
++        wifi_health_reset();
+         ui_set_wifi(NULL);
+         return;
+     }
+@@ -4710,11 +4887,16 @@ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidde
+     } else {
+         // The person's own change ends a trial: a revert never undoes it.
+         (void)wifi_known_trial_end();
++        // Likewise a health probe round: its snapshot must never put a
++        // network the person just chose or removed back.
++        wifi_health_reset();
+     }
+ }
+ 
+ bool app_wifi_forget(const char *ssid) {
+-    return wifi_known_forget(ssid);
++    bool forgotten = wifi_known_forget(ssid);
++    if (forgotten) wifi_health_reset();
++    return forgotten;
+ }
+ 
+ #define MUSE_VM_RETRY_MIN_US (5LL * 1000 * 1000)
+@@ -4790,7 +4972,7 @@ app_wifi_join_t app_wifi_join_saved(int timeout_ms, bool first_only) {
+     bool paired = config_is_provisioned();
+     char joined[WIFI_KNOWN_SSID_MAX + 1];
+     app_wifi_join_t result = join_saved_networks(
+-        timeout_ms, first_only ? JOIN_FIRST : JOIN_ANY, paired, joined);
++        timeout_ms, first_only ? JOIN_FIRST : JOIN_ANY, paired, joined, NULL);
+     if (result == APP_WIFI_JOINED) {
+         ui_set_wifi(joined);
+         ui_set_status("wifi_connected");
+@@ -5268,7 +5450,7 @@ static bool join_wifi_for_ota_boot(void) {
+                                   BUILT_IN_WIFI_AUTH, WIFI_CONNECT_TIMEOUT_MS);
+     } else {
+         char ssid[WIFI_KNOWN_SSID_MAX + 1] = {0};
+-        joined = join_saved_networks(WIFI_CONNECT_TIMEOUT_MS, JOIN_ANY, true, ssid)
++        joined = join_saved_networks(WIFI_CONNECT_TIMEOUT_MS, JOIN_ANY, true, ssid, NULL)
+                  == APP_WIFI_JOINED;
+     }
+     heap_snapshot("OTA boot");
+@@ -5993,7 +6175,7 @@ void app_run(void) {
+                 // The boot scan, when it ran, already shows which are in range.
+                 join_mode_t mode = setup_complete && !skip_boot_scan ? JOIN_ANY_CACHED : JOIN_ANY;
+                 wifi_joined = join_saved_networks(WIFI_CONNECT_TIMEOUT_MS, mode, false,
+-                                                  joined) == APP_WIFI_JOINED;
++                                                  joined, NULL) == APP_WIFI_JOINED;
+             }
+             atomic_store(&s_background_join, false);
+             operation_gate_give();
+@@ -6072,6 +6254,7 @@ void app_run(void) {
+ #endif
+ 
+         wifi_trial_tick();
++        wifi_health_tick();
+ #if CONFIG_MUSE_ENABLED
+         muse_keep_vm_session();
+ #else

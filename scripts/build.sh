@@ -38,24 +38,32 @@ SDKCONFIG="$BUILD_DIR/sdkconfig"
 
 # token 注入建置目錄 sdkconfig（存在則替換 CONFIG_GADGET_SDK_TOKEN，不存在則建最小檔；
 # 其餘設定由 board.sh 的 SDKCONFIG_DEFAULTS 補齊）。不印 token。
+# 同時釘住 OTA 兩開關：既存建置目錄的 sdkconfig 已把舊值寫死成
+# 「# CONFIG_HOMEHUB_OTA_ENABLED is not set」，SDKCONFIG_DEFAULTS 只補缺失
+# 符號、不覆寫既存值，所以只改 devices overlay 不會生效。overlay
+# (devices/sdkconfig.muse-ai-passport) 是意圖的留痕來源，這裡是讓增量
+# 建置也照做的執行點；全新目錄建置時兩者一致。見 docs/hook-architecture.md §5。
 mkdir -p "$BUILD_DIR"
 python3 - "$SDKCONFIG" "$TOKEN_FILE" <<'PY'
 import os, re, sys
 sdkconfig, token_file = sys.argv[1], sys.argv[2]
 tok = open(token_file).read().strip()
 assert tok, "empty token file"
-line = f'CONFIG_GADGET_SDK_TOKEN="{tok}"'
-if os.path.exists(sdkconfig):
-    txt = open(sdkconfig).read()
-    if re.search(r'^CONFIG_GADGET_SDK_TOKEN=', txt, re.M):
-        txt = re.sub(r'^CONFIG_GADGET_SDK_TOKEN=.*$', line, txt, count=1, flags=re.M)
+settings = {
+    "CONFIG_GADGET_SDK_TOKEN": f'CONFIG_GADGET_SDK_TOKEN="{tok}"',
+    "CONFIG_HOMEHUB_OTA_ENABLED": "CONFIG_HOMEHUB_OTA_ENABLED=y",
+    "CONFIG_HOMEHUB_OTA_BOOT": "CONFIG_HOMEHUB_OTA_BOOT=y",
+}
+txt = open(sdkconfig).read() if os.path.exists(sdkconfig) else ""
+for key, line in settings.items():
+    pat = rf'^{key}=.*$|^# {key} is not set$'
+    if re.search(pat, txt, re.M):
+        txt = re.sub(pat, line, txt, count=1, flags=re.M)
     else:
         txt += line + "\n"
-else:
-    txt = line + "\n"
 open(sdkconfig, "w").write(txt)
 os.chmod(sdkconfig, 0o600)
-print("sdkconfig token injected")
+print("sdkconfig token + OTA switches injected")
 PY
 
 # shellcheck disable=SC1091
