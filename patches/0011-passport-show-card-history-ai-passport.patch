@@ -1,0 +1,944 @@
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index 8091207..7519c76 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -42,6 +42,9 @@
+ 
+ #include "muse_link.h"
+ #include "muse_wifi.h"
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++#include "muse_ui.h"   /* muse_ui_history_push_reply: up-key recall */
++#endif
+ #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+ #include "muse_review.h"
+ #endif
+@@ -575,6 +578,15 @@ static void log_heap(const char *where)
+ 
+ static void end_turn(void)
+ {
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* Recall history: keep the completed reply (s_turn.text, the assembled
++     * messages joined) before the next turn overwrites it. Failed turns
++     * never set replied, so errors stay out of history. */
++    if (s_turn.replied && s_turn.text[0]) {
++        muse_ui_history_push_reply(s_turn.text);
++    }
++    s_turn.replied = false;
++#endif
+     drop(RX_NOTE);
+     drop(RX_SUB);
+     /* stage/chunk are freed here and at upload-done (turn_end), never held
+diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
+index b25baa5..bffb45a 100644
+--- a/esp32/components/muse/muse_input.c
++++ b/esp32/components/muse/muse_input.c
+@@ -671,6 +671,14 @@ static void aux_key(bool pressed, bool edge, bool injected)
+         }
+         return;
+     }
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* While recalling history, the down (aux) key steps newer instead of
++     * opening the menu; stepping past the newest exits browsing and the
++     * press is spent (the next press opens the menu as usual). */
++    if (edge && pressed && muse_ui_history_active() && muse_ui_history_step(-1)) {
++        return;
++    }
++#endif
+     if (muse_board->touch) {
+         aux_button(pressed, edge);
+     } else {
+@@ -881,7 +889,15 @@ static void keyboard_buttons(unsigned ev)
+     }
+     muse_state_poke();
+     if (ev & MUSE_BTN_ESCAPE) muse_menu_key(MUSE_MENU_BACK);
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* Idle up key recalls history (older); the step declines while the menu
++     * is open, a turn runs, or nothing is recorded, and the key keeps its
++     * menu meaning then. Asleep presses already woke and returned above. */
++    else if ((ev & MUSE_BTN_UP) && muse_ui_history_step(1)) {
++    } else if (ev & MUSE_BTN_UP) muse_menu_key(MUSE_MENU_UP);
++#else
+     else if (ev & MUSE_BTN_UP) muse_menu_key(MUSE_MENU_UP);
++#endif
+     else if (ev & MUSE_BTN_DOWN) muse_menu_key(MUSE_MENU_DOWN);
+     else if (ev & MUSE_BTN_LEFT) muse_menu_key(MUSE_MENU_LEFT);
+     else if (ev & MUSE_BTN_RIGHT) muse_menu_key(MUSE_MENU_RIGHT);
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index 9d12dea..c176754 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -410,6 +410,55 @@ static bool s_notify_pending_show;
+ static bool s_notify_pending_hide;
+ static bool s_notify_active;
+ #endif
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* passport.show_card overlay (muse_ui_card_show in muse_ui.h). All of the
++ * feature's text RAM is one boot-time heap block in the retention bank
++ * (s_parena, allocated in muse_ui_start): card copy, recall ring, render
++ * scratch, display-font copies. Not BSS (the first build's ~2.6 KB there
++ * shrank the heap region until the TLS handshake alloc(4437) failed and
++ * no session came up) and not the DMA bank (the register send checks its
++ * free reserve; a later build sat 112 B short). The LVGL objects are
++ * built on first show and deleted on hide (passport_card_build/destroy),
++ * so their heap cost exists only while a card is actually on screen and
++ * is handed back before the next turn's allocations. Text stays UTF-8
++ * (caption_font's CJK fallback renders it); the WG1200 notify path's
++ * muse_text_to_ascii folding must not be copied here. */
++#define PASSPORT_HISTORY_MAX 4
++#define PASSPORT_HISTORY_TEXT_MAX 320
++#define PASSPORT_HISTORY_BROWSE_S 20
++typedef struct {
++    char title[65];
++    char text[PASSPORT_HISTORY_TEXT_MAX];
++    bool is_card;
++} passport_history_t;
++typedef struct {
++    muse_ui_card_t card;
++    passport_history_t hist[PASSPORT_HISTORY_MAX];
++    char scratch[768];   /* rows+body+footer compose at render */
++    lv_font_t title_font;
++    lv_font_t big_font;
++} passport_arena_t;
++static passport_arena_t *s_parena;
++static muse_ui_card_t *s_pcard_buf;    /* &s_parena->card, once allocated */
++static passport_history_t *s_hist;     /* s_parena->hist, once allocated */
++static lv_obj_t *s_pcard;
++static lv_obj_t *s_pcard_title;
++static lv_obj_t *s_pcard_subtitle;
++static lv_obj_t *s_pcard_big;
++static lv_obj_t *s_pcard_body;
++static int64_t s_pcard_expire_us;
++static bool s_pcard_pending_show;
++static bool s_pcard_pending_hide;
++static bool s_pcard_active;
++static void passport_card_sync(void);   /* defined with muse_ui_card_show */
++/* Recall ring state (the entries live in s_parena, above). */
++static int s_hist_count;
++static int s_hist_next;              /* ring write slot (oldest when full) */
++static int s_hist_browse_age;        /* -1: not browsing; 0: newest entry */
++static int s_hist_pending_step;      /* queued by the input task, LVGL task applies */
++static int64_t s_hist_browse_until_us;
++static atomic_bool s_hist_browsing;  /* the browse state, for the input task */
++#endif
+ /* Setting a set-up gadget up again on a touch board: the code line becomes
+  * the prompt's Confirm control (a tap elsewhere does nothing; the back gesture
+  * or the phone dismisses the prompt). An update's confirm prompt takes the same
+@@ -2895,6 +2944,12 @@ static void build_overlays(void)
+     lv_label_set_text(s_notify_footer, "Tap to dismiss");
+ #endif
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* Info card overlay objects (passport.show_card) are built lazily
++     * on first show by passport_card_build(), below: creating them here
++     * spent boot-heap bytes the session's register send still needed. */
++#endif
++
+ #if CONFIG_MUSE_HATCH
+     /* Answers go out through the voice task, which display-only boards don't run. */
+     if (muse_board->touch && (muse_board->audio_init || muse_board->mic_init))
+@@ -4062,6 +4117,9 @@ static void frame_tick_body(void)
+     image_sync();
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+     notify_sync();
++#endif
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    passport_card_sync();
+ #endif
+     face_bg_sync();
+     volume_hint_sync();
+@@ -4345,6 +4403,19 @@ esp_err_t muse_ui_start(void)
+     }
+ 
+     s_image_mutex = xSemaphoreCreateMutex();
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* Info-card arena (card copy + recall ring + scratch + fonts): one
++     * boot-time allocation in the RETENTION bank, before the session takes
++     * its buffers, so neither the DMA bank's register reserve nor the heap
++     * region size changes. NULL (OOM) disables cards/history only. */
++    s_parena = heap_caps_malloc(sizeof(*s_parena),
++                                MALLOC_CAP_8BIT | MALLOC_CAP_RETENTION);
++    if (s_parena) {
++        memset(s_parena, 0, sizeof(*s_parena));
++        s_pcard_buf = &s_parena->card;
++        s_hist = s_parena->hist;
++    }
++#endif
+     muse_board->display_lock(-1);
+     /* Until someone picks a Text size, replies keep the size they had before
+      * there was one: Montserrat 14 on a small screen's full-screen page,
+@@ -4657,6 +4728,410 @@ void muse_ui_notify_hide(void)
+ }
+ #endif
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Append sanitized UTF-8 (whole characters only), the handler's rule. */
++static size_t passport_hist_put(char *dst, size_t cap, size_t n, const char *src)
++{
++    if (!src || cap == 0) return n;
++    const unsigned char *p = (const unsigned char *)src;
++    while (*p && n + 1 < cap) {
++        unsigned char c = *p;
++        if (c < 0x20) {
++            if (c == '\n') dst[n++] = '\n';
++            else if (c == '\t') dst[n++] = ' ';
++            p++;
++            continue;
++        }
++        if (c < 0x80) {
++            dst[n++] = (char)c;
++            p++;
++            continue;
++        }
++        size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
++                     : (c & 0xF8) == 0xF0 ? 4 : 0;
++        if (!len) { p++; continue; }
++        if (n + len >= cap) break;
++        bool ok = true;
++        for (size_t i = 1; i < len; i++) ok = ok && ((p[i] & 0xC0) == 0x80);
++        if (!ok) { p++; continue; }
++        memcpy(dst + n, p, len);
++        n += len;
++        p += len;
++    }
++    return n;
++}
++
++/* The previous newest entry, or NULL. Write slot is s_hist[s_hist_next]
++ * (the oldest when full), so composing there never clobbers it. */
++static const passport_history_t *passport_hist_prev_locked(void)
++{
++    if (s_hist_count == 0) return NULL;
++    return &s_hist[(s_hist_next + PASSPORT_HISTORY_MAX - 1) % PASSPORT_HISTORY_MAX];
++}
++
++static void passport_hist_advance_locked(void)
++{
++    s_hist_next = (s_hist_next + 1) % PASSPORT_HISTORY_MAX;
++    if (s_hist_count < PASSPORT_HISTORY_MAX) s_hist_count++;
++}
++
++/* Record the just-copied card (s_pcard_buf) as one flat entry: its lines
++ * joined by newlines, truncated to the slot. Image mutex held. */
++static void passport_hist_record_card_locked(void)
++{
++    if (!s_hist) return;
++    passport_history_t *e = &s_hist[s_hist_next];
++    const char *title = s_pcard_buf->title[0] ? s_pcard_buf->title
++                        : s_pcard_buf->subtitle[0] ? s_pcard_buf->subtitle
++                        : s_pcard_buf->big[0] ? s_pcard_buf->big : "";
++    size_t n = passport_hist_put(e->title, sizeof(e->title), 0, title);
++    e->title[n] = '\0';
++    e->is_card = true;
++    const char *lines[3 + MUSE_UI_CARD_MAX_ROWS + 1];
++    int nl = 0;
++    lines[nl++] = s_pcard_buf->subtitle;
++    lines[nl++] = s_pcard_buf->title;
++    lines[nl++] = s_pcard_buf->big;
++    for (int i = 0; i < s_pcard_buf->row_count; i++) lines[nl++] = s_pcard_buf->rows[i];
++    lines[nl++] = s_pcard_buf->body;
++    size_t t = 0;
++    for (int i = 0; i < nl; i++) {
++        if (!lines[i][0]) continue;
++        if (t && t + 1 < sizeof(e->text)) e->text[t++] = '\n';
++        t = passport_hist_put(e->text, sizeof(e->text), t, lines[i]);
++        if (t + 1 >= sizeof(e->text)) break;
++    }
++    e->text[t] = '\0';
++    const passport_history_t *prev = passport_hist_prev_locked();
++    if (prev && prev != e && prev->is_card
++        && !strcmp(prev->text, e->text) && !strcmp(prev->title, e->title)) {
++        return;   /* the same card again: keep one entry */
++    }
++    passport_hist_advance_locked();
++}
++
++void muse_ui_history_push_reply(const char *text)
++{
++    if (!s_ready || !s_image_mutex || !s_hist || !text || !text[0]) {
++        return;
++    }
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    passport_history_t *e = &s_hist[s_hist_next];
++    size_t n = passport_hist_put(e->text, sizeof(e->text), 0, text);
++    e->text[n] = '\0';
++    e->title[0] = '\0';
++    e->is_card = false;
++    const passport_history_t *prev = passport_hist_prev_locked();
++    bool dup = prev && prev != e && !prev->is_card && !strcmp(prev->text, e->text);
++    if (!dup) {
++        passport_hist_advance_locked();
++    }
++    if (s_hist_browse_age >= 0) {
++        /* New content ends browsing; take the recalled entry down. */
++        s_hist_browse_age = -1;
++        atomic_store(&s_hist_browsing, false);
++        s_pcard_pending_hide = true;
++        s_pcard_active = false;
++    }
++    xSemaphoreGive(s_image_mutex);
++}
++
++bool muse_ui_history_step(int dir)
++{
++    if (!s_ready || !s_image_mutex || (dir != 1 && dir != -1)) {
++        return false;
++    }
++    if (muse_menu_is_open() || muse_link_state() == MUSE_LINK_CONFIRM) {
++        return false;   /* the menu (and pairing) keep the keys */
++    }
++    muse_mode_t mode = muse_state_mode(NULL);
++    if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING
++        || mode == MUSE_MODE_SPEAKING) {
++        return false;   /* a turn in flight keeps the keys */
++    }
++    if (!muse_ui_face_active()) {
++        return false;
++    }
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    bool handled = s_hist && s_hist_count > 0 && (dir > 0 || s_hist_browse_age >= 0);
++    if (handled) {
++        s_hist_pending_step = dir;
++    }
++    xSemaphoreGive(s_image_mutex);
++    return handled;
++}
++
++bool muse_ui_history_active(void)
++{
++    return atomic_load(&s_hist_browsing);
++}
++
++bool muse_ui_card_show(const muse_ui_card_t *card)
++{
++    if (!s_ready || !s_image_mutex || !card) {
++        return false;
++    }
++    if (!card->title[0] && !card->subtitle[0] && !card->big[0]
++        && card->row_count <= 0 && !card->body[0]) {
++        return false;
++    }
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    if (!s_pcard_buf) {
++        xSemaphoreGive(s_image_mutex);
++        return false;
++    }
++    *s_pcard_buf = *card;
++    if (s_pcard_buf->row_count < 0) s_pcard_buf->row_count = 0;
++    if (s_pcard_buf->row_count > MUSE_UI_CARD_MAX_ROWS) {
++        s_pcard_buf->row_count = MUSE_UI_CARD_MAX_ROWS;
++    }
++    passport_hist_record_card_locked();
++    s_hist_browse_age = -1;   /* a fresh card replaces any recalled entry */
++    atomic_store(&s_hist_browsing, false);
++    s_pcard_expire_us = card->duration_s > 0
++        ? esp_timer_get_time() + (int64_t)card->duration_s * 1000000LL
++        : 0;
++    s_pcard_pending_show = true;
++    s_pcard_pending_hide = false;
++    muse_state_set_asleep(false);
++    muse_state_poke();
++    xSemaphoreGive(s_image_mutex);
++    return true;
++}
++
++void muse_ui_card_hide(void)
++{
++    if (!s_ready || !s_image_mutex) {
++        return;
++    }
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    s_pcard_pending_hide = true;
++    s_pcard_pending_show = false;
++    xSemaphoreGive(s_image_mutex);
++}
++
++/* One card line: set its text, hidden while empty (a hidden flex child
++ * takes no space). LVGL task, image mutex held. */
++static void pcard_set(lv_obj_t *label, const char *text)
++{
++    if (!label) return;
++    lv_label_set_text(label, text ? text : "");
++    if (text && text[0]) {
++        lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
++    } else {
++        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
++    }
++}
++
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Build the info-card overlay on first use (LVGL task, image mutex held;
++ * called from passport_card_sync). Moved out of build_overlays so the
++ * objects' heap cost lands after the session's register send, not at
++ * boot. */
++static void passport_card_build(void)
++{
++    /* Info card overlay (passport.show_card): the App chat-card skeleton
++     * (date line, heading, big line, rows, body) drawn natively on the top
++     * layer, under the pairing card. Small-screen sizing like the WG1200
++     * notify (s_w - 8). Not clickable: this board has no touch; a talk
++     * press, the menu, or the timeout dismisses it (passport_card_sync).
++     * Display fonts are Montserrat copies falling back to the caption
++     * font, the same chain reply pages use, so CJK draws at caption size
++     * and Latin/digits at display size. */
++    if (!s_parena) return;
++    s_parena->title_font = lv_font_montserrat_20;
++    s_parena->title_font.fallback = caption_font();
++    s_parena->big_font = lv_font_montserrat_28;
++    s_parena->big_font.fallback = caption_font();
++
++    s_pcard = lv_obj_create(lv_layer_top());
++    lv_obj_remove_style_all(s_pcard);
++    lv_obj_set_size(s_pcard, s_w - 8, LV_SIZE_CONTENT);
++    lv_obj_set_style_max_height(s_pcard, s_h - 32, 0);
++    lv_obj_center(s_pcard);
++    lv_obj_set_flex_flow(s_pcard, LV_FLEX_FLOW_COLUMN);
++    lv_obj_set_flex_align(s_pcard, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_set_style_pad_ver(s_pcard, 10, 0);
++    lv_obj_set_style_pad_hor(s_pcard, 10, 0);
++    lv_obj_set_style_pad_row(s_pcard, 6, 0);
++    lv_obj_set_style_radius(s_pcard, 10, 0);
++    lv_obj_set_style_bg_opa(s_pcard, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(s_pcard, lv_color_hex(0x1a1530), 0);
++    lv_obj_set_style_border_color(s_pcard, lv_color_hex(COLOR_ACCENT), 0);
++    lv_obj_set_style_border_width(s_pcard, 2, 0);
++    lv_obj_add_flag(s_pcard, LV_OBJ_FLAG_HIDDEN);
++
++    s_pcard_subtitle = make_label(s_pcard, caption_font(), COLOR_DIM);
++    lv_obj_set_width(s_pcard_subtitle, lv_pct(100));
++    lv_label_set_long_mode(s_pcard_subtitle, LV_LABEL_LONG_MODE_WRAP);
++    lv_obj_remove_flag(s_pcard_subtitle, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_flag(s_pcard_subtitle, LV_OBJ_FLAG_HIDDEN);
++
++    s_pcard_title = make_label(s_pcard, &s_parena->title_font, COLOR_ACCENT);
++    lv_obj_set_width(s_pcard_title, lv_pct(100));
++    lv_label_set_long_mode(s_pcard_title, LV_LABEL_LONG_MODE_WRAP);
++    lv_obj_remove_flag(s_pcard_title, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_flag(s_pcard_title, LV_OBJ_FLAG_HIDDEN);
++
++    s_pcard_big = make_label(s_pcard, &s_parena->big_font, COLOR_LIT);
++    lv_obj_set_width(s_pcard_big, lv_pct(100));
++    lv_label_set_long_mode(s_pcard_big, LV_LABEL_LONG_MODE_WRAP);
++    lv_obj_remove_flag(s_pcard_big, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_flag(s_pcard_big, LV_OBJ_FLAG_HIDDEN);
++
++    /* Rows and footer ride in the body label's text (composed into the
++     * arena scratch at render): five objects total, so the on-screen
++     * heap cost stays small and is returned on hide. */
++    s_pcard_body = make_label(s_pcard, caption_font(), COLOR_LIT);
++    lv_obj_set_width(s_pcard_body, lv_pct(100));
++    lv_obj_set_style_text_align(s_pcard_body, LV_TEXT_ALIGN_LEFT, 0);
++    lv_obj_set_style_text_line_space(s_pcard_body, 4, 0);
++    lv_label_set_long_mode(s_pcard_body, LV_LABEL_LONG_MODE_WRAP);
++    lv_obj_remove_flag(s_pcard_body, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_flag(s_pcard_body, LV_OBJ_FLAG_HIDDEN);
++}
++
++/* Delete the overlay and its labels, returning their heap. LVGL task,
++ * image mutex held (passport_card_sync and its helpers). */
++static void passport_card_destroy(void)
++{
++    if (!s_pcard) return;
++    lv_obj_del(s_pcard);
++    s_pcard = NULL;
++    s_pcard_title = NULL;
++    s_pcard_subtitle = NULL;
++    s_pcard_big = NULL;
++    s_pcard_body = NULL;
++}
++#endif
++
++/* Show the recalled entry at s_hist_browse_age (0 = newest) on the card:
++ * position + kind on the subtitle line, its title, and its flat text as
++ * the body. LVGL task, image mutex held. */
++static void passport_hist_render_locked(void)
++{
++    if (s_hist_browse_age >= s_hist_count) s_hist_browse_age = s_hist_count - 1;
++    int newest = (s_hist_next + PASSPORT_HISTORY_MAX - 1) % PASSPORT_HISTORY_MAX;
++    int idx = (newest - s_hist_browse_age + PASSPORT_HISTORY_MAX) % PASSPORT_HISTORY_MAX;
++    const passport_history_t *e = &s_hist[idx];
++    char pos[64];
++    snprintf(pos, sizeof(pos), "%d/%d · %s", s_hist_browse_age + 1, s_hist_count,
++             e->is_card ? "資訊卡" : "Muse 回覆");
++    pcard_set(s_pcard_subtitle, pos);
++    pcard_set(s_pcard_title, e->title);
++    pcard_set(s_pcard_big, "");
++    pcard_set(s_pcard_body, e->text);
++    if (s_pcard) lv_obj_remove_flag(s_pcard, LV_OBJ_FLAG_HIDDEN);
++    s_pcard_active = true;
++    s_pcard_expire_us = 0;   /* browsing ends by key or its own timeout */
++    s_hist_browse_until_us = esp_timer_get_time()
++        + (int64_t)PASSPORT_HISTORY_BROWSE_S * 1000000LL;
++    atomic_store(&s_hist_browsing, true);
++    muse_state_set_asleep(false);
++    muse_state_poke();
++}
++
++static void passport_hist_exit_locked(void)
++{
++    s_hist_browse_age = -1;
++    atomic_store(&s_hist_browsing, false);
++    s_pcard_active = false;
++    s_pcard_expire_us = 0;
++    passport_card_destroy();
++}
++
++/* LVGL task, every frame (called beside notify_sync): apply a pending
++ * show/hide, expire on time, and make way for a talk or the menu, whose
++ * captions live under this top-layer card. */
++static void passport_card_sync(void)
++{
++    if (!s_image_mutex) return;
++    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
++    if (!s_pcard && (s_pcard_pending_show || s_hist_pending_step)) {
++        passport_card_build();
++    }
++    if (s_pcard_pending_hide) {
++        s_pcard_pending_hide = false;
++        s_pcard_active = false;
++        s_pcard_expire_us = 0;
++        s_hist_browse_age = -1;
++        atomic_store(&s_hist_browsing, false);
++        if (!s_pcard_pending_show) passport_card_destroy();
++    }
++    if (s_pcard_pending_show) {
++        s_pcard_pending_show = false;
++        s_pcard_active = true;
++        s_hist_browse_age = -1;
++        atomic_store(&s_hist_browsing, false);
++        /* App-card order: date line, heading, big line, then rows, body
++         * and footer as wrapped text in the body label (arena scratch). */
++        pcard_set(s_pcard_subtitle, s_pcard_buf->subtitle);
++        pcard_set(s_pcard_title, s_pcard_buf->title);
++        pcard_set(s_pcard_big, s_pcard_buf->big);
++        {
++            char *scratch = s_parena ? s_parena->scratch : NULL;
++            size_t n = 0;
++            if (scratch) {
++                scratch[0] = '\0';
++                const char *lines[MUSE_UI_CARD_MAX_ROWS + 2];
++                int nl = 0;
++                for (int i = 0; i < s_pcard_buf->row_count; i++) {
++                    lines[nl++] = s_pcard_buf->rows[i];
++                }
++                lines[nl++] = s_pcard_buf->body;
++                lines[nl++] = s_pcard_buf->footer;
++                for (int i = 0; i < nl; i++) {
++                    if (!lines[i][0]) continue;
++                    if (n && n + 1 < sizeof(s_parena->scratch)) scratch[n++] = '\n';
++                    n = passport_hist_put(scratch, sizeof(s_parena->scratch), n, lines[i]);
++                    if (n + 1 >= sizeof(s_parena->scratch)) break;
++                }
++                scratch[n] = '\0';
++                pcard_set(s_pcard_body, scratch);
++            } else {
++                pcard_set(s_pcard_body, s_pcard_buf->body);
++            }
++        }
++        /* Made before the pairing card on the top layer, so it stays
++         * under pairing/passcode cards (same as the WG1200 notify). */
++        if (s_pcard) lv_obj_remove_flag(s_pcard, LV_OBJ_FLAG_HIDDEN);
++        muse_state_set_asleep(false);
++        muse_state_poke();
++    }
++    if (s_hist_pending_step) {
++        int dir = s_hist_pending_step;
++        s_hist_pending_step = 0;
++        if (s_hist_count > 0) {
++            if (dir > 0) {
++                /* Older: enter at the newest, then stop at the oldest. */
++                s_hist_browse_age = s_hist_browse_age < 0 ? 0
++                    : (s_hist_browse_age + 1 < s_hist_count
++                           ? s_hist_browse_age + 1 : s_hist_count - 1);
++                passport_hist_render_locked();
++            } else if (s_hist_browse_age == 0) {
++                passport_hist_exit_locked();   /* newer past the newest: out */
++            } else if (s_hist_browse_age > 0) {
++                s_hist_browse_age--;
++                passport_hist_render_locked();
++            }
++        }
++    }
++    if (s_hist_browse_age >= 0) {
++        if (esp_timer_get_time() >= s_hist_browse_until_us
++            || muse_state_mode(NULL) == MUSE_MODE_LISTENING || muse_menu_is_open()) {
++            passport_hist_exit_locked();
++        }
++    } else if (s_pcard_active
++        && (muse_state_mode(NULL) == MUSE_MODE_LISTENING || muse_menu_is_open()
++            || (s_pcard_expire_us > 0 && esp_timer_get_time() >= s_pcard_expire_us))) {
++        s_pcard_active = false;
++        s_pcard_expire_us = 0;
++        passport_card_destroy();
++    }
++    xSemaphoreGive(s_image_mutex);
++}
++#endif
++
+ #if CONFIG_MUSE_WATCHER_CAMERA
+ void muse_ui_camera_hint(bool visible)
+ {
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index ca6ad75..03358b4 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -126,6 +126,45 @@ bool muse_ui_notify_show(const char *title, const char *message, int duration_s)
+ void muse_ui_notify_hide(void);
+ #endif
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Information card (passport.show_card), callable from any task. Wakes the
++ * screen and shows the App-card skeleton natively: subtitle (top line, e.g.
++ * a date), title, one large line (big), up to MUSE_UI_CARD_MAX_ROWS text
++ * rows, then a body paragraph. All strings are UTF-8 and stay UTF-8 (the
++ * caption font's CJK fallback draws them; nothing is folded to ASCII).
++ * Auto-dismisses after duration_s seconds (0 = stay until a talk starts,
++ * the menu opens, or another card replaces it); muse_ui_card_hide() hides
++ * it now. The card is copied under the image mutex and applied on the next
++ * LVGL frame, like muse_ui_notify_show. */
++#define MUSE_UI_CARD_MAX_ROWS 4
++typedef struct {
++    char title[97];
++    char subtitle[97];
++    char big[65];   /* the one enlarged line; "" for none */
++    char rows[MUSE_UI_CARD_MAX_ROWS][97];
++    int row_count;  /* 0..MUSE_UI_CARD_MAX_ROWS */
++    char body[321];
++    char footer[65];   /* small bottom line (source/time note); "" for none */
++    int duration_s;
++} muse_ui_card_t;
++bool muse_ui_card_show(const muse_ui_card_t *card);
++void muse_ui_card_hide(void);
++/* Recall history (the board's up key): every completed chat reply and every
++ * shown card is kept in a small static ring (no heap, allocated at link
++ * time). muse_ui_history_push_reply is called from any task when a reply
++ * completes; muse_ui_card_show records cards itself. muse_ui_history_step
++ * (any task; +1 older, -1 newer) queues one step for the LVGL task and
++ * returns false when the press keeps its usual meaning (menu open, a turn
++ * running, or nothing recorded yet). muse_ui_history_active reads the
++ * browsing state (any task). Browsing shows the entry on the info card:
++ * UP steps older (stops at the oldest), the down/aux key steps newer and
++ * steps out past the newest; a talk press, the menu, a 20 s pause, or new
++ * content ends browsing. */
++void muse_ui_history_push_reply(const char *text);
++bool muse_ui_history_step(int dir);
++bool muse_ui_history_active(void);
++#endif
++
+ /* Bench testing, from any task: streams the screen over USB serial. */
+ void muse_ui_request_snapshot(void);
+ /* The update card asks for its confirm press and is on show (muse_local_press_set_shown). Any task. */
+diff --git a/esp32/components/passport_hooks/include/passport_hooks.inc b/esp32/components/passport_hooks/include/passport_hooks.inc
+index 9d67a14..2c89cbe 100644
+--- a/esp32/components/passport_hooks/include/passport_hooks.inc
++++ b/esp32/components/passport_hooks/include/passport_hooks.inc
+@@ -39,6 +39,7 @@ extern "C" {
+ #include "wifi_known.h"
+ #include "wifi_mgr.h"
+ #include "ota.h"
++#include "muse_ui.h"   // muse_ui_card_t / muse_ui_card_show (passport.show_card)
+ bool app_start_remote_ota(const char *url, bool force, ota_status_cb cb, void *user);
+ }
+ 
+@@ -323,6 +324,284 @@ static cJSON *passport_ota_optional_params(void) {
+     return optional;
+ }
+ 
++// ---- passport.show_card -----------------------------------------------------
++// Show an information card on the device screen: the App chat-card skeleton
++// (subtitle date line, title, one big line, label+value rows, body) drawn
++// with native LVGL widgets (muse_ui_card_show), because the gadget protocol
++// has no server-rendered card channel and display.* (JPEG download) is off
++// on this board. The handler only validates and copies into one heap struct
++// (~1.3 KB, freed before the reply); the UI copies it under the image
++// mutex into static buffers and applies it on the next LVGL frame, so the
++// session task never touches LVGL objects and showing allocates no heap on
++// the UI side. Card text is never logged (it can be private); only counts.
++// Schema (all fields optional, at least one content field required):
++//   title    string  heading line (over 96 bytes: truncated)
++//   subtitle string  small top line, e.g. a date
++//   rows     array   {label?, value, big?} items; the first big:true row
++//                    renders large, up to 4 further rows as text lines
++//   body     string  paragraph under the rows; alone, a plain text card
++//   footer   string  small bottom line (source/time); never counts as content
++//   duration_s int   0..120, default 20; 0 stays until talk/menu/replace
++// Total text over 2048 bytes is refused so a card stays a glance, not a page.
++#define PASSPORT_CARD_TOTAL_MAX 2048
++#define PASSPORT_CARD_DURATION_DEFAULT_S 20
++
++// Append sanitized UTF-8 to dst[n..cap): bytes land whole or not at all (a
++// multi-byte character is never split), C0 controls other than newline are
++// dropped and tab becomes a space. Returns the new length.
++static size_t passport_card_put(char *dst, size_t cap, size_t n, const char *src) {
++    if (!src || cap == 0) return n;
++    const unsigned char *p = (const unsigned char *)src;
++    while (*p && n + 1 < cap) {
++        unsigned char c = *p;
++        if (c < 0x20) {
++            if (c == '\n') dst[n++] = '\n';
++            else if (c == '\t') dst[n++] = ' ';
++            p++;
++            continue;
++        }
++        if (c < 0x80) {
++            dst[n++] = (char)c;
++            p++;
++            continue;
++        }
++        size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
++                     : (c & 0xF8) == 0xF0 ? 4 : 0;
++        if (!len) { p++; continue; }   // stray continuation/lead byte: drop
++        if (n + len >= cap) break;     // would split the character: stop
++        bool ok = true;
++        for (size_t i = 1; i < len; i++) ok = ok && ((p[i] & 0xC0) == 0x80);
++        if (!ok) { p++; continue; }
++        memcpy(dst + n, p, len);
++        n += len;
++        p += len;
++    }
++    return n;
++}
++
++static void passport_card_copy(char *dst, size_t cap, const char *src) {
++    if (!cap) return;
++    dst[passport_card_put(dst, cap, 0, src)] = '\0';
++}
++
++// "label value", or just one of them; written straight into the card slot.
++static void passport_card_row(char *dst, size_t cap, const char *label,
++                              const char *value) {
++    size_t n = passport_card_put(dst, cap, 0, label);
++    if (n && value && value[0] && n + 1 < cap) {
++        dst[n++] = ' ';
++    }
++    n = passport_card_put(dst, cap, n, value);
++    dst[n] = '\0';
++}
++
++static void passport_card_reply_error(noise_ctrl_session_generation_t generation,
++                                      const char *request_id, const char *code,
++                                      const char *message) {
++    cJSON *result = cJSON_CreateObject();
++    if (!result) return;
++    cJSON *error = cJSON_AddObjectToObject(result, "error");
++    cJSON_AddBoolToObject(result, "ok", false);
++    if (error) {
++        cJSON_AddStringToObject(error, "code", code);
++        cJSON_AddStringToObject(error, "message", message);
++    }
++    queue_result(generation, request_id, result);
++}
++
++// Sum of every card string's length, stopping past the cap: the size guard
++// runs before anything is copied, on borrowed pointers only.
++static bool passport_card_too_large(const cJSON *params) {
++    size_t total = 0;
++    const char *keys[] = {"title", "subtitle", "body", "footer"};
++    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++        cJSON *item = params ? cJSON_GetObjectItem(params, keys[k]) : nullptr;
++        total += cJSON_IsString(item) && item->valuestring
++                     ? strlen(item->valuestring) : 0;
++        if (total > PASSPORT_CARD_TOTAL_MAX) return true;
++    }
++    cJSON *rows = params ? cJSON_GetObjectItem(params, "rows") : nullptr;
++    if (cJSON_IsArray(rows)) {
++        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
++            const cJSON *row = cJSON_GetArrayItem(rows, i);
++            if (!cJSON_IsObject(row)) continue;
++            cJSON *label = cJSON_GetObjectItem(row, "label");
++            cJSON *value = cJSON_GetObjectItem(row, "value");
++            total += cJSON_IsString(label) && label->valuestring
++                         ? strlen(label->valuestring) : 0;
++            total += cJSON_IsString(value) && value->valuestring
++                         ? strlen(value->valuestring) : 0;
++            if (total > PASSPORT_CARD_TOTAL_MAX) return true;
++        }
++    }
++    return false;
++}
++
++static void passport_show_card_handler(const cJSON *params,
++                                       noise_ctrl_session_generation_t generation,
++                                       const char *request_id) {
++    muse_ui_card_t *card = (muse_ui_card_t *)calloc(1, sizeof(*card));
++    if (!card) {
++        passport_card_reply_error(generation, request_id, "out_of_memory",
++                                  "could not build the card");
++        return;
++    }
++    if (passport_card_too_large(params)) {
++        free(card);
++        passport_card_reply_error(generation, request_id, "invalid_params",
++                                  "card text over 2048 bytes; shorten it");
++        return;
++    }
++
++    const char *fields[] = {"title", "subtitle", "body", "footer"};
++    char *slots[] = {card->title, card->subtitle, card->body, card->footer};
++    const size_t caps[] = {sizeof(card->title), sizeof(card->subtitle),
++                           sizeof(card->body), sizeof(card->footer)};
++    for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); k++) {
++        cJSON *item = params ? cJSON_GetObjectItem(params, fields[k]) : nullptr;
++        if (!item || cJSON_IsNull(item)) continue;
++        if (!cJSON_IsString(item) || !item->valuestring) {
++            free(card);
++            passport_card_reply_error(generation, request_id, "invalid_params",
++                                      "title/subtitle/body/footer must be strings");
++            return;
++        }
++        passport_card_copy(slots[k], caps[k], item->valuestring);
++    }
++
++    int duration_s = PASSPORT_CARD_DURATION_DEFAULT_S;
++    cJSON *dur = params ? cJSON_GetObjectItem(params, "duration_s") : nullptr;
++    if (dur && !cJSON_IsNull(dur)) {
++        if (!cJSON_IsNumber(dur) || dur->valuedouble < 0 || dur->valuedouble > 120) {
++            free(card);
++            passport_card_reply_error(generation, request_id, "invalid_params",
++                                      "duration_s must be an integer between 0 and 120");
++            return;
++        }
++        duration_s = (int)dur->valuedouble;
++    }
++
++    bool truncated = false;
++    cJSON *rows = params ? cJSON_GetObjectItem(params, "rows") : nullptr;
++    if (rows && !cJSON_IsNull(rows)) {
++        if (!cJSON_IsArray(rows)) {
++            free(card);
++            passport_card_reply_error(generation, request_id, "invalid_params",
++                                      "rows must be an array of {label, value, big}");
++            return;
++        }
++        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
++            const cJSON *row = cJSON_GetArrayItem(rows, i);
++            if (!cJSON_IsObject(row)) {
++                free(card);
++                passport_card_reply_error(generation, request_id, "invalid_params",
++                                          "each row must be an object {label, value, big}");
++                return;
++            }
++            cJSON *label = cJSON_GetObjectItem(row, "label");
++            cJSON *value = cJSON_GetObjectItem(row, "value");
++            if ((label && !cJSON_IsNull(label)
++                 && (!cJSON_IsString(label) || !label->valuestring))
++                || !cJSON_IsString(value) || !value->valuestring) {
++                free(card);
++                passport_card_reply_error(generation, request_id, "invalid_params",
++                                          "each row needs a string value (label optional)");
++                return;
++            }
++            const char *lab = label && cJSON_IsString(label) ? label->valuestring : "";
++            bool big = cJSON_IsTrue(cJSON_GetObjectItem(row, "big"));
++            if (big && !card->big[0]) {
++                passport_card_row(card->big, sizeof(card->big), lab, value->valuestring);
++            } else if (card->row_count < MUSE_UI_CARD_MAX_ROWS) {
++                passport_card_row(card->rows[card->row_count],
++                                  sizeof(card->rows[card->row_count]), lab,
++                                  value->valuestring);
++                card->row_count++;
++            } else {
++                truncated = true;
++            }
++        }
++    }
++
++    bool empty = !card->title[0] && !card->subtitle[0] && !card->big[0]
++                 && card->row_count == 0 && !card->body[0];
++    if (empty) {
++        free(card);
++        passport_card_reply_error(generation, request_id, "missing_param",
++                                  "nothing to show: give a title, rows, or body");
++        return;
++    }
++    card->duration_s = duration_s;
++    bool has_big = card->big[0] != '\0';
++    int shown_rows = card->row_count;
++    // Build the reply before showing, so an allocation failure answers
++    // error without a card appearing behind it.
++    cJSON *payload = cJSON_CreateObject();
++    cJSON *result = cJSON_CreateObject();
++    if (!payload || !result) {
++        cJSON_Delete(payload);
++        cJSON_Delete(result);
++        free(card);
++        passport_card_reply_error(generation, request_id, "out_of_memory",
++                                  "could not build the show_card reply");
++        return;
++    }
++    bool shown = muse_ui_card_show(card);
++    free(card);
++    if (!shown) {
++        cJSON_Delete(payload);
++        cJSON_Delete(result);
++        passport_card_reply_error(generation, request_id, "unavailable",
++                                  "display UI is not ready");
++        return;
++    }
++    ESP_LOGI(TAG, "passport hook: show_card shown big=%d rows=%d dur=%d trunc=%d",
++             (int)has_big, shown_rows, duration_s, (int)truncated);
++    cJSON_AddBoolToObject(payload, "shown", true);
++    cJSON_AddBoolToObject(payload, "big_shown", has_big);
++    cJSON_AddNumberToObject(payload, "rows_shown", shown_rows);
++    cJSON_AddBoolToObject(payload, "truncated", truncated);
++    cJSON_AddNumberToObject(payload, "duration_s", duration_s);
++    cJSON_AddBoolToObject(result, "ok", true);
++    cJSON_AddItemToObject(result, "payload", payload);
++    queue_result(generation, request_id, result);
++}
++
++static cJSON *passport_show_card_optional_params(void) {
++    cJSON *optional = cJSON_CreateObject();
++    if (!optional) return nullptr;
++    cJSON_AddItemToObject(optional, "title",
++        string_param("Card heading, the large line (e.g. the event name). Optional; "
++                     "at least one of title, rows or body is required."));
++    cJSON_AddItemToObject(optional, "subtitle",
++        string_param("Small top line above the title, e.g. a date like "
++                     "\"Tomorrow, Dec 12\". Optional."));
++    cJSON *rows = cJSON_CreateObject();
++    if (rows) {
++        cJSON_AddStringToObject(rows, "type", "array");
++        cJSON_AddStringToObject(rows, "description",
++            "Up to 4 rows are shown as text lines; the first row with big:true "
++            "is shown in large type instead. Each row is an object "
++            "{\"label\": string (optional), \"value\": string (required), "
++            "\"big\": boolean (optional)}; mark at most one row big. Optional.");
++        cJSON_AddItemToObject(optional, "rows", rows);
++    }
++    cJSON_AddItemToObject(optional, "body",
++        string_param("Paragraph under the rows. Optional; with no title or "
++                     "rows the card is a plain text card."));
++    cJSON_AddItemToObject(optional, "footer",
++        string_param("Small bottom line, e.g. source or time. Optional."));
++    cJSON *duration = cJSON_CreateObject();
++    if (duration) {
++        cJSON_AddStringToObject(duration, "type", "integer");
++        cJSON_AddStringToObject(duration, "description",
++            "Seconds on screen before returning to the status screen "
++            "(0-120, default 20; 0 stays until the user talks or opens the menu).");
++        cJSON_AddItemToObject(optional, "duration_s", duration);
++    }
++    return optional;
++}
++
+ // ---- registry ---------------------------------------------------------------
+ 
+ static const passport_hook_t s_passport_hooks[] = {
+@@ -340,6 +619,17 @@ static const passport_hook_t s_passport_hooks[] = {
+       "unsupported) arrives asynchronously.",
+       passport_ota_handler, passport_ota_required_params,
+       passport_ota_optional_params },
++    { "passport.show_card",
++      "Show an info card on this device's screen (240x320): subtitle (top "
++      "line, e.g. a date), title, rows of label+value (mark at most one row "
++      "big:true for large type), a body paragraph and a footer line. Use "
++      "for weather, schedules, reminders and any glanceable summary. "
++      "Params: title, subtitle, rows, body, footer all optional but at "
++      "least one content field is needed; "
++      "duration_s default 20 (0 = stay). At most 4 text rows are shown. "
++      "Plain native card: no images, no links.",
++      passport_show_card_handler, nullptr,
++      passport_show_card_optional_params },
+ };
+ 
+ static bool passport_hooks_safe_mode(void) {
