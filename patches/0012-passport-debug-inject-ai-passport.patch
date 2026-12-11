@@ -1,0 +1,589 @@
+diff --git a/esp32/components/muse/muse_ble.c b/esp32/components/muse/muse_ble.c
+index ae9f1e9..03067cd 100644
+--- a/esp32/components/muse/muse_ble.c
++++ b/esp32/components/muse/muse_ble.c
+@@ -46,6 +46,10 @@
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+ #include "wg1200_card_prompt.h"
+ #endif
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++#include "cJSON.h"
++#include "muse_ui.h"   /* muse_ui_card_parse/show, history recall (debug below) */
++#endif
+ 
+ static const char *TAG = "muse_ble";
+ 
+@@ -217,7 +221,8 @@ static void forget_link_secrets(void)
+ static void report(const char *cmd, const char *v, const char *res)
+ {
+     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
+-                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy");
++                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
++                  !strncmp(cmd, "passport.card", 13) || !strncmp(cmd, "passport.hist", 13);
+     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
+     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
+     muse_state_poke();
+@@ -230,6 +235,52 @@ static void report(const char *cmd, const char *v, const char *res)
+     }
+ }
+ 
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++/* Wired-console debug for passport.show_card + the up-key recall history
++ * (docs/show-card.md "本機除錯注入指令"): passport.card=<json> runs the
++ * identical parse (muse_ui_card_parse) and render (muse_ui_card_show) the
++ * link.invoke handler uses; passport.hist=<text> stores one entry through
++ * muse_ui_history_push_reply, the same store a completed chat reply uses;
++ * passport.up / passport.down step the recall ring exactly as the up key
++ * (older, stops at the oldest) and the down/aux key (newer, out past the
++ * newest) do. All four are wired-only (!wireless in run_command, the
++ * wg1200 card.prompt precedent): the USB console is physical access, the
++ * same trust as wifi.pass, and no BLE write can reach them. Card/reply
++ * text is never logged (report() masks these two commands like secrets);
++ * results carry counts only. Kept in production firmware on purpose: the
++ * debug path stays available without a reflash. */
++static const char *passport_debug_card(const char *json, char *buf, size_t len)
++{
++    cJSON *root = cJSON_Parse(json);
++    if (!root || !cJSON_IsObject(root)) {
++        cJSON_Delete(root);
++        return "error: invalid_params: passport.card needs a JSON object";
++    }
++    muse_ui_card_t *card = (muse_ui_card_t *)calloc(1, sizeof(*card));
++    if (!card) {
++        cJSON_Delete(root);
++        return "error: out_of_memory: could not build the debug card";
++    }
++    muse_ui_card_parse_t pres;
++    bool parsed = muse_ui_card_parse(root, card, &pres);
++    cJSON_Delete(root);
++    if (!parsed) {
++        snprintf(buf, len, "error: %s: %s", pres.err_code, pres.err_msg);
++        free(card);
++        return buf;
++    }
++    bool shown = muse_ui_card_show(card);
++    free(card);
++    if (!shown) {
++        return "error: unavailable: display UI is not ready";
++    }
++    snprintf(buf, len, "ok: card shown big=%d rows=%d dur=%d trunc=%d",
++             (int)pres.has_big, pres.rows_shown, pres.duration_s,
++             (int)pres.truncated);
++    return buf;
++}
++#endif
++
+ /* origin: where the line came from (muse_line_origin.h). Wi-Fi and account writes from a wireless origin (the GATT
+  * write, which already needs the passkey bond) go through the setup gate; a wired console's line runs with no window
+  * (the USB console is fully open: an automated run never waits on a person). */
+@@ -243,6 +294,9 @@ static void run_command(char *cmd, muse_line_origin_t origin)
+     }
+     int n;
+     const char *res = "ok";
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    char dbg[160];   /* passport.card result detail (counts/errors only) */
++#endif
+ 
+     bool wireless = origin != MUSE_LINE_WIRED;   /* anything but the physical console port: fail closed */
+     bool part = s_token_parts && s_token_buf && !strcmp(cmd, "hatch.token+");
+@@ -332,6 +386,29 @@ static void run_command(char *cmd, muse_line_origin_t origin)
+     } else if (!wireless && wg1200_card_prompt_command(cmd, v, &res)) {
+         /* card.prompt=, card.prompt+= and card.prompt?: the USB console only */
+ #endif
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    } else if (!wireless && !strcmp(cmd, "passport.card")) {
++        /* Local debug injection: same parse+render as passport.show_card.
++         * The wired line buffer caps the JSON (~1 KB on the console); the
++         * 2048-byte schema cap still applies inside the parse. */
++        res = passport_debug_card(v, dbg, sizeof(dbg));
++    } else if (!wireless && !strcmp(cmd, "passport.hist")) {
++        if (!v[0]) {
++            res = "error: passport.hist needs text";
++        } else {
++            muse_ui_history_push_reply(v);   /* the real-reply store */
++            res = "ok: hist stored";
++        }
++    } else if (!wireless && (!strcmp(cmd, "passport.up") || !strcmp(cmd, "passport.down"))) {
++        if (v[0] && strcmp(v, "1")) {
++            res = "error: passport.up/down take no value (or =1)";
++        } else if (muse_ui_history_step(cmd[9] == 'u' ? 1 : -1)) {
++            /* up: older (stops at oldest); down: newer (out past newest) */
++            res = cmd[9] == 'u' ? "ok: browse older queued" : "ok: browse newer queued";
++        } else {
++            res = "error: browse declined";
++        }
++#endif
+ #if CONFIG_MUSE_MOTION_GESTURES
+     } else if (!strcmp(cmd, "motion.lift") && parse_int(v, 0, 1, &n)) {
+         muse_settings_set_lift_wake(n);
+diff --git a/esp32/components/muse/muse_ble.h b/esp32/components/muse/muse_ble.h
+index 955a038..aee57e9 100644
+--- a/esp32/components/muse/muse_ble.h
++++ b/esp32/components/muse/muse_ble.h
+@@ -35,7 +35,10 @@
+  *                        kept in RAM and saved only at an empty hatch.token+;
+  *                        a hatch.token+ without earlier parts is refused),
+  *                        hatch.test, volume, mic_gain,
+- *                        brightness, sleep
++ *                        brightness, sleep; on AI Passport also the
++ *                        wired-console-only debug words passport.card,
++ *                        passport.hist, passport.up, passport.down (never
++ *                        over BLE; see muse_ble.c)
+  *   STATUS (read/notify) JSON snapshot; notifies a short result after each CMD
+  *
+  * Both require an encrypted, MITM-protected link: the phone pairs with the
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index c176754..ce53c7b 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -16,6 +16,7 @@
+ 
+ #include "muse_theme_lvgl.h"
+ #include "muse_ui.h"
++#include "cJSON.h"   /* muse_ui_card_parse: the shared show_card ruleset */
+ #include "muse_home.h"
+ #include "muse_swipe.h"
+ #include "muse_mic_ring.h"
+@@ -4833,6 +4834,9 @@ void muse_ui_history_push_reply(const char *text)
+         s_pcard_pending_hide = true;
+         s_pcard_active = false;
+     }
++    /* Counts only: reply text is never logged (it can be private). */
++    ESP_LOGI(TAG, "passport hist: reply stored dup=%d count=%d",
++             (int)dup, s_hist_count);
+     xSemaphoreGive(s_image_mutex);
+ }
+ 
+@@ -4856,6 +4860,8 @@ bool muse_ui_history_step(int dir)
+     bool handled = s_hist && s_hist_count > 0 && (dir > 0 || s_hist_browse_age >= 0);
+     if (handled) {
+         s_hist_pending_step = dir;
++        ESP_LOGI(TAG, "passport hist: step dir=%d queued count=%d",
++                 dir, s_hist_count);
+     }
+     xSemaphoreGive(s_image_mutex);
+     return handled;
+@@ -4866,6 +4872,154 @@ bool muse_ui_history_active(void)
+     return atomic_load(&s_hist_browsing);
+ }
+ 
++/* The shared show_card ruleset (moved here from passport_hooks.inc so the
++ * wired debug command passport.card in muse_ble.c runs the identical
++ * parse; the link handler keeps only reply framing). Order is contract:
++ * total-size guard first, then field types/copies, duration, rows, and
++ * finally the nothing-to-show check. Uses passport_hist_put, the same
++ * UTF-8-safe append the history ring uses. */
++#define PASSPORT_CARD_TOTAL_MAX 2048
++#define PASSPORT_CARD_DURATION_DEFAULT_S 20
++
++/* "label value", or just one of them; written straight into the card slot. */
++static void passport_card_row(char *dst, size_t cap, const char *label,
++                              const char *value)
++{
++    size_t n = passport_hist_put(dst, cap, 0, label);
++    if (n && value && value[0] && n + 1 < cap) {
++        dst[n++] = ' ';
++    }
++    n = passport_hist_put(dst, cap, n, value);
++    dst[n] = '\0';
++}
++
++/* Sum of every card string's length, stopping past the cap: the size guard
++ * runs before anything is copied, on borrowed pointers only. */
++static bool passport_card_too_large(const cJSON *params)
++{
++    size_t total = 0;
++    const char *keys[] = {"title", "subtitle", "body", "footer"};
++    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++        cJSON *item = params ? cJSON_GetObjectItem((cJSON *)params, keys[k]) : NULL;
++        total += cJSON_IsString(item) && item->valuestring
++                     ? strlen(item->valuestring) : 0;
++        if (total > PASSPORT_CARD_TOTAL_MAX) return true;
++    }
++    cJSON *rows = params ? cJSON_GetObjectItem((cJSON *)params, "rows") : NULL;
++    if (cJSON_IsArray(rows)) {
++        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
++            const cJSON *row = cJSON_GetArrayItem(rows, i);
++            if (!cJSON_IsObject(row)) continue;
++            cJSON *label = cJSON_GetObjectItem((cJSON *)row, "label");
++            cJSON *value = cJSON_GetObjectItem((cJSON *)row, "value");
++            total += cJSON_IsString(label) && label->valuestring
++                         ? strlen(label->valuestring) : 0;
++            total += cJSON_IsString(value) && value->valuestring
++                         ? strlen(value->valuestring) : 0;
++            if (total > PASSPORT_CARD_TOTAL_MAX) return true;
++        }
++    }
++    return false;
++}
++
++bool muse_ui_card_parse(const struct cJSON *params_in, muse_ui_card_t *out,
++                        muse_ui_card_parse_t *res)
++{
++    const cJSON *params = params_in;
++    muse_ui_card_parse_t local;
++    if (!res) res = &local;
++    memset(res, 0, sizeof(*res));
++    if (!out) {
++        res->err_code = "invalid_params";
++        res->err_msg = "no card buffer";
++        return false;
++    }
++    if (passport_card_too_large(params)) {
++        res->err_code = "invalid_params";
++        res->err_msg = "card text over 2048 bytes; shorten it";
++        return false;
++    }
++
++    const char *fields[] = {"title", "subtitle", "body", "footer"};
++    char *slots[] = {out->title, out->subtitle, out->body, out->footer};
++    const size_t caps[] = {sizeof(out->title), sizeof(out->subtitle),
++                           sizeof(out->body), sizeof(out->footer)};
++    for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); k++) {
++        cJSON *item = params ? cJSON_GetObjectItem((cJSON *)params, fields[k]) : NULL;
++        if (!item || cJSON_IsNull(item)) continue;
++        if (!cJSON_IsString(item) || !item->valuestring) {
++            res->err_code = "invalid_params";
++            res->err_msg = "title/subtitle/body/footer must be strings";
++            return false;
++        }
++        slots[k][passport_hist_put(slots[k], caps[k], 0, item->valuestring)] = '\0';
++    }
++
++    int duration_s = PASSPORT_CARD_DURATION_DEFAULT_S;
++    cJSON *dur = params ? cJSON_GetObjectItem((cJSON *)params, "duration_s") : NULL;
++    if (dur && !cJSON_IsNull(dur)) {
++        if (!cJSON_IsNumber(dur) || dur->valuedouble < 0 || dur->valuedouble > 120) {
++            res->err_code = "invalid_params";
++            res->err_msg = "duration_s must be an integer between 0 and 120";
++            return false;
++        }
++        duration_s = (int)dur->valuedouble;
++    }
++
++    bool truncated = false;
++    cJSON *rows = params ? cJSON_GetObjectItem((cJSON *)params, "rows") : NULL;
++    if (rows && !cJSON_IsNull(rows)) {
++        if (!cJSON_IsArray(rows)) {
++            res->err_code = "invalid_params";
++            res->err_msg = "rows must be an array of {label, value, big}";
++            return false;
++        }
++        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
++            const cJSON *row = cJSON_GetArrayItem(rows, i);
++            if (!cJSON_IsObject(row)) {
++                res->err_code = "invalid_params";
++                res->err_msg = "each row must be an object {label, value, big}";
++                return false;
++            }
++            cJSON *label = cJSON_GetObjectItem((cJSON *)row, "label");
++            cJSON *value = cJSON_GetObjectItem((cJSON *)row, "value");
++            if ((label && !cJSON_IsNull(label)
++                 && (!cJSON_IsString(label) || !label->valuestring))
++                || !cJSON_IsString(value) || !value->valuestring) {
++                res->err_code = "invalid_params";
++                res->err_msg = "each row needs a string value (label optional)";
++                return false;
++            }
++            const char *lab = label && cJSON_IsString(label) ? label->valuestring : "";
++            bool big = cJSON_IsTrue(cJSON_GetObjectItem((cJSON *)row, "big"));
++            if (big && !out->big[0]) {
++                passport_card_row(out->big, sizeof(out->big), lab, value->valuestring);
++            } else if (out->row_count < MUSE_UI_CARD_MAX_ROWS) {
++                passport_card_row(out->rows[out->row_count],
++                                  sizeof(out->rows[out->row_count]), lab,
++                                  value->valuestring);
++                out->row_count++;
++            } else {
++                truncated = true;
++            }
++        }
++    }
++
++    bool empty = !out->title[0] && !out->subtitle[0] && !out->big[0]
++                 && out->row_count == 0 && !out->body[0];
++    if (empty) {
++        res->err_code = "missing_param";
++        res->err_msg = "nothing to show: give a title, rows, or body";
++        return false;
++    }
++    out->duration_s = duration_s;
++    res->has_big = out->big[0] != '\0';
++    res->rows_shown = out->row_count;
++    res->truncated = truncated;
++    res->duration_s = duration_s;
++    return true;
++}
++
+ bool muse_ui_card_show(const muse_ui_card_t *card)
+ {
+     if (!s_ready || !s_image_mutex || !card) {
+@@ -5029,6 +5183,8 @@ static void passport_hist_render_locked(void)
+     atomic_store(&s_hist_browsing, true);
+     muse_state_set_asleep(false);
+     muse_state_poke();
++    ESP_LOGI(TAG, "passport hist: show %d/%d card=%d",
++             s_hist_browse_age + 1, s_hist_count, (int)e->is_card);
+ }
+ 
+ static void passport_hist_exit_locked(void)
+@@ -5038,6 +5194,7 @@ static void passport_hist_exit_locked(void)
+     s_pcard_active = false;
+     s_pcard_expire_us = 0;
+     passport_card_destroy();
++    ESP_LOGI(TAG, "passport hist: exit browse");
+ }
+ 
+ /* LVGL task, every frame (called beside notify_sync): apply a pending
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index 03358b4..8e0cbeb 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -149,6 +149,27 @@ typedef struct {
+ } muse_ui_card_t;
+ bool muse_ui_card_show(const muse_ui_card_t *card);
+ void muse_ui_card_hide(void);
++/* Parse+validate a show_card params object into a zeroed card: the one
++ * ruleset the link.invoke handler (passport_hooks.inc) and the wired debug
++ * command (passport.card in muse_ble.c) share, so local injection exercises
++ * the same parse show_card uses. Field types, the 2048-byte total cap,
++ * per-field UTF-8-safe truncation, rows (first big:true large, up to
++ * MUSE_UI_CARD_MAX_ROWS text rows), duration_s 0..120 (default 20), and
++ * missing content -> missing_param. On failure res names the refusal
++ * (err_code/err_msg) and *out must not be shown; on success res carries
++ * the reply counts. The caller owns *out's buffer. `struct cJSON` spells
++ * the cJSON type without pulling cJSON.h into every includer. */
++struct cJSON;
++typedef struct {
++    const char *err_code;  /* NULL on success: missing_param/invalid_params */
++    const char *err_msg;
++    bool has_big;
++    int rows_shown;
++    bool truncated;
++    int duration_s;
++} muse_ui_card_parse_t;
++bool muse_ui_card_parse(const struct cJSON *params, muse_ui_card_t *out,
++                        muse_ui_card_parse_t *res);
+ /* Recall history (the board's up key): every completed chat reply and every
+  * shown card is kept in a small static ring (no heap, allocated at link
+  * time). muse_ui_history_push_reply is called from any task when a reply
+diff --git a/esp32/components/passport_hooks/include/passport_hooks.inc b/esp32/components/passport_hooks/include/passport_hooks.inc
+index 2c89cbe..7c57c20 100644
+--- a/esp32/components/passport_hooks/include/passport_hooks.inc
++++ b/esp32/components/passport_hooks/include/passport_hooks.inc
+@@ -343,58 +343,10 @@ static cJSON *passport_ota_optional_params(void) {
+ //   footer   string  small bottom line (source/time); never counts as content
+ //   duration_s int   0..120, default 20; 0 stays until talk/menu/replace
+ // Total text over 2048 bytes is refused so a card stays a glance, not a page.
+-#define PASSPORT_CARD_TOTAL_MAX 2048
+-#define PASSPORT_CARD_DURATION_DEFAULT_S 20
+-
+-// Append sanitized UTF-8 to dst[n..cap): bytes land whole or not at all (a
+-// multi-byte character is never split), C0 controls other than newline are
+-// dropped and tab becomes a space. Returns the new length.
+-static size_t passport_card_put(char *dst, size_t cap, size_t n, const char *src) {
+-    if (!src || cap == 0) return n;
+-    const unsigned char *p = (const unsigned char *)src;
+-    while (*p && n + 1 < cap) {
+-        unsigned char c = *p;
+-        if (c < 0x20) {
+-            if (c == '\n') dst[n++] = '\n';
+-            else if (c == '\t') dst[n++] = ' ';
+-            p++;
+-            continue;
+-        }
+-        if (c < 0x80) {
+-            dst[n++] = (char)c;
+-            p++;
+-            continue;
+-        }
+-        size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+-                     : (c & 0xF8) == 0xF0 ? 4 : 0;
+-        if (!len) { p++; continue; }   // stray continuation/lead byte: drop
+-        if (n + len >= cap) break;     // would split the character: stop
+-        bool ok = true;
+-        for (size_t i = 1; i < len; i++) ok = ok && ((p[i] & 0xC0) == 0x80);
+-        if (!ok) { p++; continue; }
+-        memcpy(dst + n, p, len);
+-        n += len;
+-        p += len;
+-    }
+-    return n;
+-}
+-
+-static void passport_card_copy(char *dst, size_t cap, const char *src) {
+-    if (!cap) return;
+-    dst[passport_card_put(dst, cap, 0, src)] = '\0';
+-}
+-
+-// "label value", or just one of them; written straight into the card slot.
+-static void passport_card_row(char *dst, size_t cap, const char *label,
+-                              const char *value) {
+-    size_t n = passport_card_put(dst, cap, 0, label);
+-    if (n && value && value[0] && n + 1 < cap) {
+-        dst[n++] = ' ';
+-    }
+-    n = passport_card_put(dst, cap, n, value);
+-    dst[n] = '\0';
+-}
+-
++// (The 2048 cap, the 20 s default, and every validation rule now live
++// in muse_ui_card_parse, muse_ui.c: the wired debug command
++// passport.card must run the identical parse, so the ruleset has one
++// home. This handler keeps only reply framing.)
+ static void passport_card_reply_error(noise_ctrl_session_generation_t generation,
+                                       const char *request_id, const char *code,
+                                       const char *message) {
+@@ -409,34 +361,6 @@ static void passport_card_reply_error(noise_ctrl_session_generation_t generation
+     queue_result(generation, request_id, result);
+ }
+ 
+-// Sum of every card string's length, stopping past the cap: the size guard
+-// runs before anything is copied, on borrowed pointers only.
+-static bool passport_card_too_large(const cJSON *params) {
+-    size_t total = 0;
+-    const char *keys[] = {"title", "subtitle", "body", "footer"};
+-    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+-        cJSON *item = params ? cJSON_GetObjectItem(params, keys[k]) : nullptr;
+-        total += cJSON_IsString(item) && item->valuestring
+-                     ? strlen(item->valuestring) : 0;
+-        if (total > PASSPORT_CARD_TOTAL_MAX) return true;
+-    }
+-    cJSON *rows = params ? cJSON_GetObjectItem(params, "rows") : nullptr;
+-    if (cJSON_IsArray(rows)) {
+-        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
+-            const cJSON *row = cJSON_GetArrayItem(rows, i);
+-            if (!cJSON_IsObject(row)) continue;
+-            cJSON *label = cJSON_GetObjectItem(row, "label");
+-            cJSON *value = cJSON_GetObjectItem(row, "value");
+-            total += cJSON_IsString(label) && label->valuestring
+-                         ? strlen(label->valuestring) : 0;
+-            total += cJSON_IsString(value) && value->valuestring
+-                         ? strlen(value->valuestring) : 0;
+-            if (total > PASSPORT_CARD_TOTAL_MAX) return true;
+-        }
+-    }
+-    return false;
+-}
+-
+ static void passport_show_card_handler(const cJSON *params,
+                                        noise_ctrl_session_generation_t generation,
+                                        const char *request_id) {
+@@ -446,94 +370,13 @@ static void passport_show_card_handler(const cJSON *params,
+                                   "could not build the card");
+         return;
+     }
+-    if (passport_card_too_large(params)) {
+-        free(card);
+-        passport_card_reply_error(generation, request_id, "invalid_params",
+-                                  "card text over 2048 bytes; shorten it");
+-        return;
+-    }
+-
+-    const char *fields[] = {"title", "subtitle", "body", "footer"};
+-    char *slots[] = {card->title, card->subtitle, card->body, card->footer};
+-    const size_t caps[] = {sizeof(card->title), sizeof(card->subtitle),
+-                           sizeof(card->body), sizeof(card->footer)};
+-    for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); k++) {
+-        cJSON *item = params ? cJSON_GetObjectItem(params, fields[k]) : nullptr;
+-        if (!item || cJSON_IsNull(item)) continue;
+-        if (!cJSON_IsString(item) || !item->valuestring) {
+-            free(card);
+-            passport_card_reply_error(generation, request_id, "invalid_params",
+-                                      "title/subtitle/body/footer must be strings");
+-            return;
+-        }
+-        passport_card_copy(slots[k], caps[k], item->valuestring);
+-    }
+-
+-    int duration_s = PASSPORT_CARD_DURATION_DEFAULT_S;
+-    cJSON *dur = params ? cJSON_GetObjectItem(params, "duration_s") : nullptr;
+-    if (dur && !cJSON_IsNull(dur)) {
+-        if (!cJSON_IsNumber(dur) || dur->valuedouble < 0 || dur->valuedouble > 120) {
+-            free(card);
+-            passport_card_reply_error(generation, request_id, "invalid_params",
+-                                      "duration_s must be an integer between 0 and 120");
+-            return;
+-        }
+-        duration_s = (int)dur->valuedouble;
+-    }
+-
+-    bool truncated = false;
+-    cJSON *rows = params ? cJSON_GetObjectItem(params, "rows") : nullptr;
+-    if (rows && !cJSON_IsNull(rows)) {
+-        if (!cJSON_IsArray(rows)) {
+-            free(card);
+-            passport_card_reply_error(generation, request_id, "invalid_params",
+-                                      "rows must be an array of {label, value, big}");
+-            return;
+-        }
+-        for (int i = 0; i < cJSON_GetArraySize(rows); i++) {
+-            const cJSON *row = cJSON_GetArrayItem(rows, i);
+-            if (!cJSON_IsObject(row)) {
+-                free(card);
+-                passport_card_reply_error(generation, request_id, "invalid_params",
+-                                          "each row must be an object {label, value, big}");
+-                return;
+-            }
+-            cJSON *label = cJSON_GetObjectItem(row, "label");
+-            cJSON *value = cJSON_GetObjectItem(row, "value");
+-            if ((label && !cJSON_IsNull(label)
+-                 && (!cJSON_IsString(label) || !label->valuestring))
+-                || !cJSON_IsString(value) || !value->valuestring) {
+-                free(card);
+-                passport_card_reply_error(generation, request_id, "invalid_params",
+-                                          "each row needs a string value (label optional)");
+-                return;
+-            }
+-            const char *lab = label && cJSON_IsString(label) ? label->valuestring : "";
+-            bool big = cJSON_IsTrue(cJSON_GetObjectItem(row, "big"));
+-            if (big && !card->big[0]) {
+-                passport_card_row(card->big, sizeof(card->big), lab, value->valuestring);
+-            } else if (card->row_count < MUSE_UI_CARD_MAX_ROWS) {
+-                passport_card_row(card->rows[card->row_count],
+-                                  sizeof(card->rows[card->row_count]), lab,
+-                                  value->valuestring);
+-                card->row_count++;
+-            } else {
+-                truncated = true;
+-            }
+-        }
+-    }
+-
+-    bool empty = !card->title[0] && !card->subtitle[0] && !card->big[0]
+-                 && card->row_count == 0 && !card->body[0];
+-    if (empty) {
++    muse_ui_card_parse_t pres;
++    if (!muse_ui_card_parse(params, card, &pres)) {
+         free(card);
+-        passport_card_reply_error(generation, request_id, "missing_param",
+-                                  "nothing to show: give a title, rows, or body");
++        passport_card_reply_error(generation, request_id, pres.err_code,
++                                  pres.err_msg);
+         return;
+     }
+-    card->duration_s = duration_s;
+-    bool has_big = card->big[0] != '\0';
+-    int shown_rows = card->row_count;
+     // Build the reply before showing, so an allocation failure answers
+     // error without a card appearing behind it.
+     cJSON *payload = cJSON_CreateObject();
+@@ -556,12 +399,13 @@ static void passport_show_card_handler(const cJSON *params,
+         return;
+     }
+     ESP_LOGI(TAG, "passport hook: show_card shown big=%d rows=%d dur=%d trunc=%d",
+-             (int)has_big, shown_rows, duration_s, (int)truncated);
++             (int)pres.has_big, pres.rows_shown, pres.duration_s,
++             (int)pres.truncated);
+     cJSON_AddBoolToObject(payload, "shown", true);
+-    cJSON_AddBoolToObject(payload, "big_shown", has_big);
+-    cJSON_AddNumberToObject(payload, "rows_shown", shown_rows);
+-    cJSON_AddBoolToObject(payload, "truncated", truncated);
+-    cJSON_AddNumberToObject(payload, "duration_s", duration_s);
++    cJSON_AddBoolToObject(payload, "big_shown", pres.has_big);
++    cJSON_AddNumberToObject(payload, "rows_shown", pres.rows_shown);
++    cJSON_AddBoolToObject(payload, "truncated", pres.truncated);
++    cJSON_AddNumberToObject(payload, "duration_s", pres.duration_s);
+     cJSON_AddBoolToObject(result, "ok", true);
+     cJSON_AddItemToObject(result, "payload", payload);
+     queue_result(generation, request_id, result);

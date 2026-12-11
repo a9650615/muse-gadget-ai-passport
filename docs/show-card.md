@@ -1,6 +1,6 @@
-# passport.show_card 資訊卡契約（2026-12-11，patch 0011）
+# passport.show_card 資訊卡契約（2026-12-11，patch 0011＋0012）
 
-範圍：`passport.show_card` 掛件指令＋上鍵回顧歷史，落在 patches `0011-passport-show-card-history-ai-passport.patch`（接續 0001–0010）。掛接層原則見 `docs/hook-architecture.md` §2/§4，本文只寫這兩功能的契約與記憶體帳。
+範圍：`passport.show_card` 掛件指令＋上鍵回顧歷史，落在 patches `0011-passport-show-card-history-ai-passport.patch`（接續 0001–0010）；本機除錯注入見 patch `0012-passport-debug-inject-ai-passport.patch`（接續 0011）。掛接層原則見 `docs/hook-architecture.md` §2/§4，本文只寫這兩功能的契約與記憶體帳。
 
 ## 邊界（先講做不到什麼）
 
@@ -97,6 +97,31 @@ AI Passport 三鍵在板定義 `key_edges`（`boards/board_ai_passport.c`）：O
 - 瀏覽畫面沿用資訊卡外框：subtitle 列顯示 `n/總數 · Muse 回覆|資訊卡`，title 顯示該筆標題（回覆無標題則隱藏），body 顯示扁平文字。
 - 睡眠中按 UP 只喚醒螢幕（`keyboard_buttons` 既有行為先喚醒並 return），不進瀏覽；下一次按才進瀏覽。
 
+## 本機除錯注入指令（patch 0012）
+
+背景：FIX8 的驗收卡在 Boss 必須親自到 Muse App 觸發，而 bench talk 注入（`key=talk,MS`、`d`/`u` bench 鍵）走的是按鍵＋語音管線，三試都到不了 console parser。但 `muse_ble` 的指令解析器本來就同時吃序列埠（USB CDC 以 `>` 前綴開頭的行 → `muse_ble_command(..., MUSE_LINE_WIRED)`）與 BLE GATT 寫入（共用 `run_command`，`wifi.ssid/pass/forget` 的 FIX7 假網路測試就是這樣在序列埠上跑的）。0012 在這條既有分派上加 `passport.*` 四字，讓主 session 直接在 aipc 上自己測完卡片渲染與上鍵歷史邏輯，不用 Boss、不用雲端。
+
+| 指令（序列埠 `>` 前綴行） | 行為（與正式路徑同一函式） | 回覆（log `cmd ... -> ...`） |
+|---|---|---|
+| `passport.card=<json>` | JSON → `muse_ui_card_parse`（見下同源）→ `muse_ui_card_show` 渲染並存進歷史環 | `ok: card shown big=… rows=… dur=… trunc=…` 或 `error: <code>: <msg>`（錯誤碼同 handler） |
+| `passport.hist=<text>` | `muse_ui_history_push_reply`（真實回覆同一 store 函式；瀏覽中存入會結束瀏覽，如真回覆到來） | `ok: hist stored`；空字串 → `error: passport.hist needs text` |
+| `passport.up`（或 `=1`） | `muse_ui_history_step(+1)`：等同閒置 UP 鍵（往更舊、到最舊停住） | `ok: browse older queued` 或 `error: browse declined`（選單開/turn 進行/非 face/歷史空，與真按鍵 declined 時同條件） |
+| `passport.down`（或 `=1`） | `muse_ui_history_step(-1)`：等同 DOWN(aux) 鍵（往新走、最新再按退出瀏覽） | `ok: browse newer queued` 或 `error: browse declined` |
+
+同源保證：0012 把驗證＋複製規則自 `passport_hooks.inc` 移入 `muse_ui.c` 成 `muse_ui_card_parse()`（欄位型別、2048B 總上限、duration、rows、截斷規則與錯誤訊息原樣搬移），link.invoke handler 只留回覆框架、改呼叫 parse；`passport.card` 走同一 parse 再呼叫同一個 `muse_ui_card_show`。不是另寫一份渲染邏輯，改一處兩路同時受驗。發送方式：USB CDC 115200、`>`＋指令＋`\n`；瀏覽步進之間隔 1–2 秒（pending step 單槽、LVGL 下一幀套用，連發會被併掉）。
+
+### 安全邊界（寫明，不默默擴大暴露面）
+
+- **只接受實體序列埠輸入**：四字在 `run_command` 以 `!wireless` 閘守（`origin != MUSE_LINE_WIRED` 一律拒絕，未知來源 fail-closed），與 WG1200 `card.prompt` 的既有慣例相同。BLE CMD characteristic 寫入 `passport.*` 只會得到 `error: unknown command or bad value`；未加入 provisioning 清單、未開任何無線入口。
+- **信任模型與 `wifi.pass` 相同**：USB 序列埠本來只有實體插線的人摸得到；同一解析器上早就有配網與 token 寫入指令。這組指令不寫 NVS、不改配網、不聯外，最壞效果是螢幕顯示一張卡或瀏覽本機歷史環。
+- **文字不入 log**：`report()` 把 `passport.card`/`passport.hist` 列入遮蔽清單（同 `wifi.pass`），log 只出計數與錯誤碼；`muse_ui` 新增的 hist 計數 log（`reply stored`、`step … queued`、`show n/N`）同樣只印數字。
+- **保留在正式韌體（預設開）**：守衛只有 `CONFIG_MUSE_BOARD_AI_PASSPORT`（此板專屬）＋ wired-only 閘，沒有新增 Kconfig 旋鈕；之後 debug 還用得上，免重刷。關閉方式＝重建置時不 apply 0012。
+- **長度上限**：console 行緩衝 1024B，`>passport.card=` 前綴後 JSON 實用上限約 1 KB（短於 schema 的 2048B 總文字上限）——超長卡只能走 link.invoke；被截斷的 JSON 以 `invalid_params` 退回，不猜測。
+
+### 證據範圍（誠實缺口）
+
+本地注入能證明 parse→render→history 全鏈（FIX9 四步實測，log 在 debug 目錄 `serial-fix9-*.log`），但證明不了「Muse 雲端實際呼叫」那一哩：模型是否照 register 的 help 組出合法 payload（rows 形狀、`big` 欄位等），仍需 Boss 在 Muse App 說一句話觸發、主 session 監聽 `passport hook: show_card shown` log 才能最終確認。回合中 `turn heap` 探針（`largest8 ≥ 8365`）亦仍待真實語音回合——debug 注入不模擬 turn。
+
 ## 記憶體帳（實測迭代，bytes）
 
 開機 heap 主區（`heap_init` RAM region）：FIX7 版 122 KiB。1.3 KB 級的常駐新增在此板已足以壓垮 session（見下），故所有新增文字 RAM 都避開 BSS 與 DMA bank：
@@ -123,4 +148,5 @@ signed bin 仍 3,674,112 bytes（槽位餘量 389,120 不變），partition-tabl
 
 - handler 與註冊在 `passport_hooks.inc`（`passport.show_card` 一列註冊），UI 渲染在 `muse_ui.c/.h`（`muse_ui_card_show/hide`、`muse_ui_history_*`，`CONFIG_MUSE_BOARD_AI_PASSPORT` 守衛），按鍵鉤在 `muse_input.c`（UP 分支＋aux 瀏覽攔截），回覆記錄鉤在 `muse_chat_link.c` `end_turn()`。WG1200 notify 及其它板別不動。
 - Patch 單包 `0011-passport-show-card-history-ai-passport.patch`（5 檔 +832 行）：兩功能共用 `muse_ui.c/.h` 同幾段程式，拆包需切 hunk 且中間版不可獨立建置，故合併一包；與 0001–0010 正交（檔案面：`muse_ui.c/.h`、`muse_input.c` 為 0001–0010 未觸碰，`muse_chat_link.c`/`passport_hooks.inc` 接續其上）。乾淨 `799c86f` 依序 apply 0001–0011 後 8 個受影響檔案與建置 tree `cmp` identical。
+- Patch `0012-passport-debug-inject-ai-passport.patch`（5 檔 +274/−172）：解析規則移入 `muse_ui.c` 成 `muse_ui_card_parse` 兩路共用（handler 只留回覆框架，行為與錯誤訊息不變）、`muse_ble.c` 加 wired-only 的 `passport.card/hist/up/down` 分派、`muse_ui.c/.h` 加計數 log。乾淨 `799c86f` 依序 apply 0001–0012 後 5 檔與建置 tree `cmp` identical。未 commit，留主 session 收尾。
 - 文件落點選擇：新寫本文（`docs/show-card.md`）而非補進 `hook-architecture.md`——該文是掛接層總綱（§4 checklist 通用），卡片契約＋歷史狀態機＋三迭記憶體證據屬功能規格，獨立成文並回指 §4。
