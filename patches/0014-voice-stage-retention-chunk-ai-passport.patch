@@ -1,0 +1,47 @@
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index dcaddce..01d7177 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -52,7 +52,11 @@
+ static const char *TAG = "muse_chat_link";
+ 
+ #define MIC_RATE 16000
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++#define STAGE_BYTES 768                 /* FIX11: 768 B PCM (24 ms) -> 1 KB base64 per body chunk (was 1536/2 KB, 48 ms): half-size queue copies and TLS records carve less of the hole the pump gates measure per chunk */
++#else
+ #define STAGE_BYTES 1536                /* PCM per body chunk: 2 KB of base64, 48 ms */
++#endif
+ #define CHUNK_BYTES (STAGE_BYTES / 3 * 4)
+ #define ACK_MAX 2048
+ #define ROW_MAX 12288                   /* maximum subscription line gathered across frames */
+@@ -878,8 +882,30 @@ void muse_hatch_turn_begin(void)
+ #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+     s_turn.review = muse_review_turn();
+ #endif
++#if CONFIG_MUSE_BOARD_AI_PASSPORT
++    /* FIX11: stage/chunk sit in the retention bank (like the typed turn's
++     * stack in muse_hatch_text_turn and the show_card arena), not the
++     * internal DMA heap the TX pump's 16K total-free gate measures.
++     * Neither buffer is touched by a DMA engine (base64 is CPU work and
++     * req_send copies into its own block), so retention is safe here.
++     * Holding them in internal RAM through the recording dropped DMA
++     * free below that gate at chunk boundaries: every "request TX held"
++     * line in serial9/serial12 passes the contiguous-DMA and TLS-block
++     * gates and fails only the total gate, shortfall median ~1.0 KB
++     * (22 of 24 lines within the 3.6 KB these buffers carve at the old
++     * 1536-byte stage; ~1.8 KB total now, in retention) -- the sender
++     * timed out behind the pump its own buffers were starving
++     * (CAN'T KEEP UP). Plain malloc is the fallback when the bank
++     * cannot give a block. */
++    s_turn.stage = heap_caps_malloc(STAGE_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_RETENTION);
++    if (!s_turn.stage) s_turn.stage = malloc(STAGE_BYTES);
++    s_turn.chunk = heap_caps_malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL),
++                                    MALLOC_CAP_8BIT | MALLOC_CAP_RETENTION);
++    if (!s_turn.chunk) s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
++#else
+     s_turn.stage = malloc(STAGE_BYTES);
+     s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
++#endif
+     if (!s_turn.stage || !s_turn.chunk) {
+         fail("OUT OF MEMORY");
+         return;
